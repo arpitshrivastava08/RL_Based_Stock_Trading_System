@@ -1,6 +1,19 @@
 # Intelligent Stock Trading System
 
-> *Reinforcement Learning · Sentiment Analysis · Ensemble · Sliding Window Retrain*
+> Reinforcement-learning ensemble (DQN · Double DQN · PPO · A2C) that trades NIFTY 50 on
+> 5-minute bars, with FinBERT news sentiment, a rule-based risk manager, sliding-window
+> retraining and a live Streamlit dashboard.
+
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![Tests](https://img.shields.io/badge/tests-33%20passing-brightgreen)
+![Stack](https://img.shields.io/badge/stack-PyTorch%20%C2%B7%20Stable--Baselines3%20%C2%B7%20Gymnasium%20%C2%B7%20Streamlit-informational)
+
+**What it does.** Every 5 minutes the system downloads the latest bars and computes 12
+scale-free technical features. Four RL agents vote BUY, HOLD or SELL, and the votes are
+weighted by each agent's Sharpe ratio on validation data. A risk manager
+(stop-loss, drawdown halt, position cap, trade limit, news-sentiment gate) approves,
+resizes or vetoes the decision, which is then executed on a **paper** portfolio
+shown in the dashboard.
 
 ---
 
@@ -9,7 +22,7 @@
 - Arpit Kumar Shrivastava (20243054)
 - Arihant Jain (20243050)
 - Anurag Yadav (20243044)
-- Anupam  (20243042)
+- Anupam (20243042)
 - Arpit Goyal (20243053)
 
 ---
@@ -19,367 +32,248 @@
 ### Live Dashboard — Market Overview & Prediction Engine
 ![Dashboard](screenshot_dashboard.png)
 
-### Price Chart with EMA Indicators & Buy/Sell Signals
+### Price Chart with EMA / Bollinger overlays and trade markers
 ![Price Chart](screenshot_price_chart.png)
 
-### Technical Indicators — RSI, MACD & Latest Values
-![Technical Indicators](screenshot_technical_indicators.png)
+*Screenshots are from v2.0. v2.1 adds a paper-portfolio panel and a held-out
+performance table.*
 
 ---
 
-An end-to-end Reinforcement Learning pipeline that fetches live market data, engineers technical features, scores financial news sentiment via FinBERT, and runs a four-agent ensemble (PPO, DQN, DDQN, A2C) to recommend **BUY / HOLD / SELL** on every 5-minute candle — with a risk management layer and a live Streamlit dashboard.
+## 📊 Results (held-out test period)
+
+NIFTY 50 (`^NSEI`), 5-minute bars of real market data only. The models were trained on 18 Mar – 28 Sep 2026,
+ensemble weights were set on 28 Sep – 21 Oct, and the models were tested on **21 Oct – 7 Dec 2026**
+(2,336 bars, never seen during training or tuning). 100k training steps per agent, 0.1%
+cost per side, full allocation.
+
+| Strategy | Total return | Sharpe | Max drawdown | Trades | Time in market |
+|---|---:|---:|---:|---:|---:|
+| A2C | **+14.47%** | **7.87** | −2.14% | 1 | 94% |
+| DQN | +14.07% | 7.56 | −2.14% | 1 | 99% |
+| Ensemble | +13.85% | 7.50 | −2.14% | 1 | 92% |
+| Buy & Hold | +13.74% | 7.35 | −2.14% | 2 | 100% |
+| PPO | +7.61% | 6.49 | −1.68% | 2 | 32% |
+| Double DQN | −5.58% | −6.62 | −5.66% | 73 | 26% |
+
+**How to read this honestly**
+
+* The test window was a strong rally (+13.7% in seven weeks), so all Sharpe ratios are
+  inflated by the short window and should not be read as long-run figures.
+* The best agents beat Buy & Hold by 0.1–0.7 percentage points, mostly by **entering
+  slightly later** and then staying long. That is a modest timing edge in a trending
+  market, not evidence of a robust alpha strategy.
+* PPO was the most cautious agent: half the return, but the smallest drawdown.
+* The custom Double DQN overtraded (73 trades) and lost money after costs. The ensemble
+  weighting gave it the minimum share, so it didn't hurt the ensemble.
+* With one trade that is still open at the end, there is no closed round trip, so win rate
+  is not meaningful for A2C, DQN or the ensemble.
+
+Reproduce the numbers with `python src/train_all.py --offline`. The full metrics,
+including Sortino, Calmar and profit factor, are written to `models/backtest_results.json`.
 
 ---
 
-## System Flow
+## 🏗️ System Flow
 
 ```
-Yahoo Finance / CSV Cache
-         │
-         ▼
-┌─────────────────┐
-│  Data Loader    │  ← yfinance API + 5-min cache + long intraday fallback builder
-└────────┬────────┘
-         │  OHLCV DataFrame
-         ▼
-┌─────────────────┐
-│ Feature Engineer│  ← RSI · MACD · EMA · Bollinger Bands · ATR
-└────────┬────────┘
-         │  feature-enriched DataFrame
-         ▼
-┌─────────────────┐
-│ Sentiment Layer │  ← NewsAPI → FinBERT (ProsusAI/finbert) → score ∈ [-1, +1]
-└────────┬────────┘
-         │  sentiment_score appended to state vector
-         ▼
-┌─────────────────┐
-│ Trading Env     │  ← Gymnasium custom env: balance, shares_held, P&L, reward
-└────────┬────────┘
-         │  observation (state_dim = features + sentiment)
-         ▼
-┌─────────────────────────────────────────┐
-│            Ensemble Engine              │
-│  ┌───────┐ ┌───────┐ ┌──────┐ ┌─────┐  │
-│  │  PPO  │ │  DQN  │ │ DDQN │ │ A2C │  │
-│  │ 0.30  │ │ 0.20  │ │ 0.20 │ │0.30 │  │
-│  └───────┘ └───────┘ └──────┘ └─────┘  │
-│         weighted-vote → final action    │
-└────────┬────────────────────────────────┘
-         │  action: BUY / HOLD / SELL
-         ▼
-┌─────────────────┐
-│  Risk Manager   │  ← stop-loss · max drawdown · position cap · overtrading guard
-└────────┬────────┘
-         │  approved / overridden action
-         ▼
-┌─────────────────┐
-│  Live Predictor │  ← runs every 5 minutes, logs PredictionResult to JSON
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│ Streamlit Dashboard │  ← candlestick chart · live action · confidence · P&L
-└─────────────────┘
+Yahoo Finance (5-min bars) ──▶ Data Loader ──▶ growing local archive (real data only)
+                                    │
+                                    ▼
+                           Feature Engineer ── RSI · MACD · EMA · Bollinger · ATR
+                                    │          → 12 scale-free state features
+                                    ▼
+   NewsAPI ──▶ FinBERT ──▶ sentiment ∈ [-1, 1]
+                                    │
+                                    ▼
+             State (15) = features (train-set z-score) + position + unrealized P&L + sentiment
+                                    │
+              ┌──────────┬──────────┼──────────┬──────────┐
+              ▼          ▼          ▼          ▼          │
+             DQN       DDQN        PPO        A2C         │  weights = softmax of
+              └──────────┴────┬─────┴──────────┘          │  validation Sharpe
+                              ▼                            │
+                    Weighted-vote Ensemble ◀───────────────┘
+                              │  BUY / HOLD / SELL + confidence
+                              ▼
+                        Risk Manager ── drawdown halt · stop-loss · sentiment gate
+                              │          · 10% position cap · 5 trades/day
+                              ▼
+                Paper portfolio + prediction log ──▶ Streamlit dashboard
+                              ▲
+        Sliding-window retrainer (end of day): fine-tune on the last 3,000 bars,
+        re-weight the ensemble, re-run the backtest
 ```
 
----
-
-## Modules
-
-### Data Loader (`src/data_loader.py`)
-
-Fetches OHLCV data from Yahoo Finance and manages a local CSV cache.
-
-| Behaviour | Detail |
-|-----------|--------|
-| Cache TTL | ~5 minutes — stale data triggers a fresh API call |
-| Fallback | If API fails, loads from the bundled CSV files in `src/data/` |
-| Key method | `StockDataLoader.load(ticker, period, interval, force_download)` |
+The design of each component is covered in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ---
 
-### Feature Engineering (`src/features.py`)
+## 🧠 How it works (summary)
 
-Computes five families of technical indicators on top of raw OHLCV data.
-
-| Indicator | Window | Signal |
-|-----------|--------|--------|
-| RSI | 14 | Momentum — overbought > 70, oversold < 30 |
-| MACD | 12 / 26 / 9 | Trend — crossover for entry / exit |
-| EMA | 12, 26 | Trend — dynamic price direction |
-| Bollinger Bands | 20, ±2σ | Volatility — band breakout detection |
-| ATR | 14 | Volatility — used for position sizing and stop-loss |
-
-All indicators are computed via the `ta` library or manual NumPy/Pandas implementations.
-
----
-
-### Sentiment Analysis (`src/sentiment.py`)
-
-Fetches financial news headlines for a ticker and converts them into a scalar sentiment score using **FinBERT** (ProsusAI/finbert).
-
-```
-NEWS SOURCES (NewsAPI / RSS / Fallback Headlines)
-      ↓
-PREPROCESSING (tokenize, clean, lowercase)
-      ↓
-FinBERT: POSITIVE → +1 · NEGATIVE → -1 · NEUTRAL → 0
-      ↓
-AGGREGATED SCORE: weighted average → float ∈ [-1.0, +1.0]
-      ↓
-STATE INJECTION: state[..., -1] = sentiment_score
-```
-
-Results are cached to `src/data/sentiment_cache.json` to avoid redundant API calls and inference runs (default refresh: 60 minutes).
+| Component | File | Highlights |
+|---|---|---|
+| Data | `src/data_loader.py` | Yahoo Finance with a 5-min cache. Yahoo only serves 60 days of 5-minute bars, so each download is merged into `data/<TICKER>_5m_archive.csv`, which grows over time. No synthetic data. |
+| Features | `src/features.py` | Raw indicators for the charts, plus scale-free versions (returns, ratios, normalized oscillators) for the agents, so models still work when the index level changes |
+| Environment | `src/env.py` | Gymnasium env, long-only, fractional shares, 0.1% cost per side. The state includes the position, and normalization stats are fitted on train data only (`models/obs_norm.json`) |
+| Reward | `src/env.py` | Risk-aware composite: return − downside semivariance + alpha vs. Buy & Hold + Treynor term ([why semivariance](docs/ARCHITECTURE.md#reward)) |
+| Agents | `src/train_dqn.py`, `src/train_ppo.py` | DQN, PPO, A2C (stable-baselines3) and a custom **Double DQN with dueling heads, NoisyNets, prioritized replay and n-step returns** (PyTorch) |
+| Ensemble | `src/ensemble.py` | Weighted vote; ties go to HOLD; weights from validation Sharpe (softmax, 5% floor) |
+| Risk | `src/risk_manager.py` | 15% drawdown halt (liquidates), 5% stop-loss, sentiment ≤ −0.5 blocks BUYs, 10% position cap, 5 trades/day |
+| Sentiment | `src/sentiment.py` | NewsAPI headlines → FinBERT (`ProsusAI/finbert`), cached for 60 min; lexicon fallback |
+| Backtest | `src/backtest.py` | Chronological 70/10/20 split, daily-sampled Sharpe/Sortino/Calmar, Buy & Hold baseline with costs |
+| Retraining | `src/retrain.py` | Fine-tunes each checkpoint on the latest window, then re-weights and re-tests; runs from the CLI or as a background job in the dashboard |
+| Live loop | `src/live_runner.py`, `src/predictor.py` | One refresh thread per process and one paper portfolio per ticker (persisted). Each bar is processed only once |
+| Dashboard | `src/app.py` | Prediction and vote breakdown, risk signal, paper P&L, candlestick chart with trade markers, held-out results, retrain controls |
 
 ---
 
-### Trading Environment (`src/env.py`)
-
-A custom **Gymnasium** environment that simulates a single-stock trading session.
-
-| Property | Value |
-|----------|-------|
-| Action space | Discrete(3) — HOLD, BUY, SELL |
-| Observation | Feature vector + sentiment score (normalized) |
-| Initial balance | ₹10,000 |
-| Transaction cost | 0.1% per trade |
-| Overtrading penalty | 0.2% when max trades/episode exceeded |
-| Trend Bonus | 1e-2 |
-| Reward | (newportfolio_val - old_portfolio_val)*1e-4 - overtrading penalty + trend bonus |
----
-
-### RL Agents & Training (`src/train_dqn.py`, `src/train_ppo.py`, `src/train_all.py`)
-
-Four agents are trained in sequence by `train_all.py`:
-
-| Agent | Library | Notes |
-|-------|---------|-------|
-| **DQN** | stable-baselines3 | Replay buffer 50k, exploration fraction 0.2 |
-| **DDQN** | custom PyTorch | Soft target updates (τ = 0.005), replay buffer 50k |
-| **PPO** | stable-baselines3 | n_steps 2048, 10 epochs, clip range 0.2 |
-| **A2C** | stable-baselines3 | n_steps 5 |
-
-Default training: **600,000 timesteps** on 2 years of 5-minute bars. Trained models are saved as `.zip` / `.pt` files in `src/models/`.
-
----
-
-### Ensemble Engine (`src/ensemble.py`)
-
-Combines the four agents via a weighted-vote mechanism.
-
-**Default weights:**
-
-| PPO | DQN | DDQN | A2C |
-|-----|-----|------|-----|
-| 0.30 | 0.20 | 0.20 | 0.30 |
-
-Weights are normalized at runtime to handle any agent that fails to load. After every sliding-window retrain, updated weights are persisted to `src/models/ensemble_weights.json` using Sharpe Ratio ((Avg. Return - Risk free Rate)/standard deviation of return ). 
-
----
-
-### Risk Manager (`src/risk_manager.py`)
-
-Guards every ensemble decision before execution.
-
-| Rule | Threshold |
-|------|-----------|
-| Stop-loss | 5% loss on current position |
-| Max drawdown | 15% from portfolio peak |
-| Position cap | 10% of total portfolio value |
-| Max trades/day | 5 trades |
-
-Risk signals: `OK · STOP_LOSS · MAX_DRAWDOWN · POSITION_CAP · OVERTRADING`
-
----
-
-### Live Predictor (`src/predictor.py`)
-
-Stateful 5-minute prediction engine that ties everything together.
-
-Each prediction cycle produces a `PredictionResult`:
-
-```python
-{
-    "timestamp":      "2025-04-08T15:30:00",
-    "ticker":         "^NSEI",
-    "current_price":  22341.50,
-    "final_action":   1,           # BUY
-    "action_name":    "BUY",
-    "confidence":     0.72,
-    "sentiment_score": 0.34,
-    "risk_signal":    "OK",
-    "risk_reason":    "",
-    "agent_votes":    {"ppo": 1, "dqn": 1, "ddqn": 0, "a2c": 1},
-    "vote_scores":    {"ppo": 0.30, "dqn": 0.20, "ddqn": 0.0, "a2c": 0.30}
-}
-```
-
-All results are appended to `src/data/predictions_log.json`.
-
----
-
-### Live Feed (`src/live_runner.py`)
-
-Background data refresh scheduler + optional Socket.IO push server.
-
-| Component | Purpose |
-|-----------|---------|
-| `DataRefreshScheduler` | Polls Yahoo Finance every 5 minutes per subscribed ticker |
-| `SocketIOServer` | Pushes latest OHLCV row to connected browser clients in real time |
-| Heartbeat | Periodic keep-alive ping to maintain WebSocket connections |
-
-Socket.IO is optional — the system runs fully without it if `python-socketio` / `eventlet` are not installed.
-
----
-
-### Sliding-Window Retrainer (`src/retrain.py`)
-
-End-of-day retraining that keeps models fresh without full retraining.
-
-- Triggers when ≥ 20 new bars have arrived since last retrain
-- Trains on the most recent **2,000 bars** (sliding window)
-- Runs **20,000 timesteps** per agent — much faster than initial training
-- Automatically updates ensemble weights in `ensemble_weights.json` after retrain
-- State (last trained bar, timestamp, metrics) persisted in `src/data/retrain_state.json`
-
----
-
-### Backtester (`src/backtest.py`)
-
-Evaluates any trained agent against held-out data.
-
-**Metrics computed:** total return, Sharpe ratio (risk-free rate 6%), max drawdown, win rate, profit factor, average trade P&L.
-
-A **Buy & Hold baseline** is always computed alongside the agent for comparison.
-
-Target Sharpe: ≥ 1.0 (minimum acceptable: 0.5).
-
----
-
-### Streamlit Dashboard (`src/app.py`)
-
-Full-screen interactive trading terminal.
-
-- Live candlestick + volume chart (Plotly)
-- Current BUY / HOLD / SELL signal with confidence badge
-- Portfolio metrics: balance, P&L, drawdown, trade count
-- Per-agent vote breakdown
-- Sentiment score gauge
-- Auto-refresh every 5 minutes via `streamlit-autorefresh`
-
----
-
-## Models (not in repo — generated by training)
-
-| File | Architecture | Trained by |
-|------|-------------|------------|
-| `src/models/ppo_stock.zip` | PPO (stable-baselines3) | `train_ppo.py` |
-| `src/models/dqn_stock.zip` | DQN (stable-baselines3) | `train_dqn.py` |
-| `src/models/ddqn_stock.pt` | Double DQN (custom PyTorch) | `train_dqn.py` |
-| `src/models/a2c_stock.zip` | A2C (stable-baselines3) | `train_ppo.py` |
-| `src/models/ensemble_weights.json` | Weight config | Updated by `retrain.py` |
-
----
-
-## Running
+## 🚀 Quick start
 
 ```bash
-# 1. Install dependencies (Python 3.10+)
+# 1. Install (Python 3.10+)
+python -m venv .venv
+.venv\Scripts\activate            # Windows   |   source .venv/bin/activate  (macOS/Linux)
 pip install -r requirements.txt
 
-# 2. Set API keys
-cp .env.example .env
-# Edit .env → NEWSAPI_KEY=your_key_here (optional — system works without it)
+# 2. (Optional) news sentiment
+cp .env.example .env              # then set NEWSAPI_KEY=...  (works without it: sentiment = 0)
 
-# 3. Initial training (one-time setup)
-python src/train_all.py --ticker ^NSEI --timesteps 100000
-
-# 4. Launch the dashboard
-streamlit run src/app.py
-
-# 5. End-of-day retrain (run after market close)
-python src/train_all.py --ticker ^NSEI --retrain
-```
-
-## Deploy
-
-The simplest deployment path is Streamlit Cloud.
-
-1. Push this repository to GitHub.
-2. Set the app entry file to `app.py` at the repository root.
-3. Keep `requirements.txt` and `runtime.txt` as they are.
-
-If you want to run the same entry point locally, use:
-
-```bash
+# 3. Launch the dashboard (trained models are included in models/)
 streamlit run app.py
 ```
 
-### Quick test run (no GPU needed)
+### Training
 
 ```bash
-python src/train_all.py --ticker ^NSEI --timesteps 50000 --quick
+python src/train_all.py                      # all 4 agents, 100k steps each (~15 min on CPU)
+python src/train_all.py --quick              # 10k-step smoke test (~2 min)
+python src/train_all.py --offline            # use only the local data archive
+python src/train_all.py --skip ddqn          # skip an agent
+python src/train_all.py --ticker RELIANCE.NS --timesteps 200000
 ```
+
+### End-of-day retraining
+
+```bash
+python src/train_all.py --retrain            # fine-tune if >= 20 new bars arrived
+python src/retrain.py --force --timesteps 20000 --agents ppo a2c
+```
+
+The same retrain can be started from the dashboard sidebar. Models reload automatically when it finishes.
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q                                    # 33 tests
+```
+
+The tests cover feature scale-invariance, environment accounting and costs, observation
+layout, the overtrading penalty, Sharpe edge cases, every risk rule, backtest accounting,
+ensemble voting and weights, the data archive and the no-synthetic-data rule, and DDQN
+train/save/load.
 
 ---
 
-## Configuration
+## ☁️ Deploy (Streamlit Community Cloud)
 
-All parameters live in `src/config.py`. Nothing is hardcoded elsewhere.
+1. Push the repository to GitHub.
+2. Create an app with **main file `app.py`** (repository root). `runtime.txt` pins Python 3.11.
+3. Optional: add `NEWSAPI_KEY` under *Settings → Secrets*.
+
+The included models, normalization stats and data archive let the app run immediately.
+
+---
+
+## ⚙️ Configuration
+
+All parameters live in [`src/config.py`](src/config.py), and all paths are resolved from the project root.
 
 ```python
-config.data.default_ticker        # "^NSEI"
-config.env.initial_balance        # 10_000.0
-config.env.transaction_cost       # 0.001 (0.1%)
-config.risk.stop_loss_pct         # 0.05 (5%)
-config.risk.max_drawdown_pct      # 0.15 (15%)
-config.train.timesteps            # 600_000
-config.retrain.window_size        # 2_000 bars
-config.retrain.retrain_timesteps  # 20_000
-config.ensemble.weights           # {ppo: 0.30, dqn: 0.20, ddqn: 0.20, a2c: 0.30}
+config.data.default_ticker            # "^NSEI"
+config.env.initial_balance            # 100_000
+config.env.transaction_cost           # 0.001  (0.1% per side)
+config.env.reward_w_downside          # 20.0   (weight on downside semivariance)
+config.train.timesteps                # 100_000
+config.train.gamma                    # 0.995
+config.backtest.train_split           # 0.70  (+ val_split 0.10, test 0.20)
+config.risk.stop_loss_pct             # 0.05
+config.risk.max_drawdown_pct          # 0.15
+config.risk.max_position_pct          # 0.10
+config.risk.max_trades_per_day        # 5
+config.risk.sentiment_veto_threshold  # -0.5
+config.retrain.window_size            # 3_000 bars
+config.retrain.retrain_timesteps      # 20_000
 ```
 
 ---
 
-## Project Structure
+## 📁 Project structure
 
 ```
-Stock_prediction-main/
+├── app.py                    # Streamlit entry point (imports src/app.py)
 ├── src/
-│   ├── app.py              # Streamlit dashboard (entry point)
-│   ├── config.py           # All configuration parameters
-│   ├── data_loader.py      # yfinance fetch + CSV cache
-│   ├── features.py         # Technical indicator engineering
-│   ├── sentiment.py        # FinBERT news sentiment scoring
-│   ├── env.py              # Custom Gymnasium trading environment
-│   ├── train_dqn.py        # DQN + DDQN training
-│   ├── train_ppo.py        # PPO + A2C training
-│   ├── train_all.py        # Master training script
-│   ├── ensemble.py         # Weighted-vote ensemble engine
-│   ├── predictor.py        # 5-minute live prediction cycle
-│   ├── live_runner.py      # Background data scheduler + Socket.IO
-│   ├── retrain.py          # Sliding-window end-of-day retrainer
-│   ├── backtest.py         # Agent evaluation + Buy & Hold baseline
-│   ├── risk_manager.py     # Stop-loss / drawdown / position guardrails
-│   ├── universe.py         # Nifty 50 ticker list
-│   ├── logger.py           # Centralized logging setup
-│   ├── data/               # CSV cache + prediction log + retrain state
-│   ├── models/             # Saved agent weights + ensemble config
-│   └── logs/               # Runtime logs
-└── requirements.txt
+│   ├── config.py             # All parameters + project-root paths
+│   ├── data_loader.py        # Yahoo download, cache, growing 5-min archive
+│   ├── features.py           # Indicators + scale-free state features
+│   ├── sentiment.py          # NewsAPI + FinBERT sentiment
+│   ├── env.py                # Gymnasium env, reward, observation builder, NormStats
+│   ├── train_dqn.py          # SB3 DQN + custom Double DQN (dueling, NoisyNet, PER, n-step)
+│   ├── train_ppo.py          # SB3 PPO + A2C
+│   ├── train_all.py          # Train → validate → weight → backtest pipeline
+│   ├── ensemble.py           # Weighted vote + Sharpe-based weights
+│   ├── risk_manager.py       # Guardrails + position sizing
+│   ├── backtest.py           # Metrics + Buy & Hold baseline
+│   ├── predictor.py          # Live predictor + paper portfolio
+│   ├── live_runner.py        # 5-min refresh scheduler (+ optional Socket.IO)
+│   ├── retrain.py            # Sliding-window fine-tuning + background job
+│   ├── app.py                # Dashboard
+│   ├── logger.py, universe.py
+├── models/                   # Trained agents, obs_norm.json, weights, backtest results
+├── data/                     # IDX_NSEI_5m_archive.csv (+ runtime caches, git-ignored)
+├── tests/                    # pytest suite
+├── docs/ARCHITECTURE.md      # Design deep-dive
+└── CHANGELOG.md              # v2.1 bug-fix log
 ```
 
 ---
 
-## Key Design Decisions
+## ⚠️ Limitations
 
-**Why four agents instead of one?** No single RL algorithm dominates across all market regimes. PPO and A2C are policy-gradient methods that handle continuous action probabilities well; DQN and DDQN are value-based and tend to be more conservative. Ensembling reduces variance and avoids the failure modes of any individual agent.
+* **Short history.** Yahoo provides only 60 days of 5-minute data, so the archive currently
+  covers about 8 months, and the test window is about 7 weeks of a single market regime.
+* **Sentiment is not learned.** There is no historical news archive aligned to 5-minute
+  bars, so agents train with randomized sentiment and live sentiment acts through
+  the risk manager's gate instead ([details](docs/ARCHITECTURE.md#why-sentiment-is-a-rule-not-a-learned-input)).
+* **Simplified execution.** The simulation assumes fills at the bar close with fixed
+  costs, no slippage model, long-only positions and fractional shares.
+* **Paper trading only.** No broker integration. This project is for education, not
+  financial advice.
 
-**Why FinBERT and not a general LLM?** FinBERT is fine-tuned specifically on financial text (Reuters, Bloomberg, SEC filings). For three-class financial sentiment classification it outperforms general-purpose models while being much lighter to run locally.
+---
 
-**Why a custom Gymnasium env rather than an off-the-shelf trading gym?** Full control over reward shaping (overtrading penalty, transaction costs, reward scaling), observation construction (feature vector + sentiment injection), and episode dynamics (max trades/episode, normalization stats).
+## 🔑 Key design decisions
 
-**Why sliding-window retrain instead of full retrain?** Full retraining at 600k timesteps takes significant time and compute. The sliding window approach retains the most recent 2,000 bars and runs 20k timesteps — enough to adapt to recent market behaviour overnight without the cost of training from scratch.
+**Why four agents?** Value-based (DQN, DDQN) and policy-gradient (PPO, A2C) methods fail
+in different ways. The results above show this: DDQN overtraded while PPO was too
+cautious. A validation-weighted vote limits the damage any single agent can do.
 
-**Why is `travel_time = 1e9` used for blocked positions?** Mirroring the routing philosophy: deleting an edge can disconnect the graph. Setting an extreme penalty lets the optimizer still find a path but strongly prefer any unblocked alternative.
+**Why scale-free features?** Raw price levels drift. A model trained with NIFTY at 22,000 would
+see unfamiliar inputs at 26,000, while returns, ratios and normalized oscillators keep
+the same distribution.
+
+**Why semivariance in the reward?** On 5-minute bars, a first-order downside penalty
+(about 0.5σ per bar) is roughly 50 times the drift, so the best policy is to never invest.
+That is exactly what v2.0's agents learned. A second-order penalty keeps the reward
+risk-aware without overwhelming the return term.
+
+**Why sliding-window fine-tuning?** It adapts the agents to recent market behaviour in
+minutes, without the cost of full retraining, and re-weights the ensemble on fresh
+validation data.
+
+**Why FinBERT?** It is trained on financial text and is light enough to run on a CPU, which suits
+three-class headline sentiment.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full list of v2.1 fixes, including the bugs that
+had stopped v2.0's agents from trading.

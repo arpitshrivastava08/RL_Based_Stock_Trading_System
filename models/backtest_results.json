@@ -1,27 +1,96 @@
 {
-  "buy_hold": {
-    "total_return": -0.07299306963807176,
-    "sharpe_ratio": -3.2581434835211898,
-    "max_drawdown": -0.15296006669297688
+  "updated_at": "2026-12-07T15:38:17",
+  "ticker": "^NSEI",
+  "mode": "initial",
+  "timesteps": 100000,
+  "train_bars": 8174,
+  "test_bars": 2336,
+  "test_start": "2026-10-21 14:20:00+05:30",
+  "test_end": "2026-12-07 15:10:00+05:30",
+  "validation_sharpe": {
+    "dqn": -0.127,
+    "ddqn": -5.666,
+    "ppo": 0.0,
+    "a2c": -0.264
   },
-  "dqn": {
-    "total_return": 0.0,
-    "sharpe_ratio": -3671020.5930133024,
-    "max_drawdown": 0.0
+  "ensemble_weights": {
+    "dqn": 0.2971,
+    "ddqn": 0.1088,
+    "ppo": 0.3133,
+    "a2c": 0.2808
   },
-  "ddqn": {
-    "total_return": 0.0,
-    "sharpe_ratio": -3671020.5930133024,
-    "max_drawdown": 0.0
-  },
-  "ppo": {
-    "total_return": 0.0,
-    "sharpe_ratio": -3671020.5930133024,
-    "max_drawdown": 0.0
-  },
-  "a2c": {
-    "total_return": 0.0,
-    "sharpe_ratio": -3671020.5930133024,
-    "max_drawdown": 0.0
+  "strategies": {
+    "buy_hold": {
+      "total_return": 0.13744631408284325,
+      "sharpe_ratio": 7.348848791189346,
+      "sortino_ratio": 15.132358563039006,
+      "max_drawdown": -0.02138255246394912,
+      "calmar_ratio": 6.427965712446026,
+      "win_rate": 1.0,
+      "profit_factor": 3.3510718556754617,
+      "trade_count": 2,
+      "exposure": 1.0,
+      "final_portfolio": 113744.63140828433
+    },
+    "dqn": {
+      "total_return": 0.14066560083417712,
+      "sharpe_ratio": 7.560551082392545,
+      "sortino_ratio": 15.614366348160708,
+      "max_drawdown": -0.021382552463949187,
+      "calmar_ratio": 6.578522422490869,
+      "win_rate": 0.0,
+      "profit_factor": 3.4838666823655218,
+      "trade_count": 1,
+      "exposure": 0.9922912205567452,
+      "final_portfolio": 114066.56008341772
+    },
+    "ddqn": {
+      "total_return": -0.05584911717603924,
+      "sharpe_ratio": -6.622268608376448,
+      "sortino_ratio": -6.921068716521304,
+      "max_drawdown": -0.056561734893677496,
+      "calmar_ratio": -0.9874010632987513,
+      "win_rate": 0.3055555555555556,
+      "profit_factor": 0.323006442527476,
+      "trade_count": 73,
+      "exposure": 0.2599571734475375,
+      "final_portfolio": 94415.08828239607
+    },
+    "ppo": {
+      "total_return": 0.07606435598706907,
+      "sharpe_ratio": 6.494094123805742,
+      "sortino_ratio": 47.388792686994904,
+      "max_drawdown": -0.016811277640807754,
+      "calmar_ratio": 4.524602925028743,
+      "win_rate": 1.0,
+      "profit_factor": 18.43522857610251,
+      "trade_count": 2,
+      "exposure": 0.31734475374732335,
+      "final_portfolio": 107606.4355987069
+    },
+    "a2c": {
+      "total_return": 0.14472048189575792,
+      "sharpe_ratio": 7.874379275692811,
+      "sortino_ratio": 16.302383718172646,
+      "max_drawdown": -0.021382552463949208,
+      "calmar_ratio": 6.768157456400743,
+      "win_rate": 0.0,
+      "profit_factor": 3.794520119623996,
+      "trade_count": 1,
+      "exposure": 0.9353319057815845,
+      "final_portfolio": 114472.04818957578
+    },
+    "ensemble": {
+      "total_return": 0.13854722926009155,
+      "sharpe_ratio": 7.50351117231033,
+      "sortino_ratio": 15.606275756209515,
+      "max_drawdown": -0.02138255246394921,
+      "calmar_ratio": 6.4794523242106346,
+      "win_rate": 0.0,
+      "profit_factor": 3.6491247405859717,
+      "trade_count": 1,
+      "exposure": 0.9241970021413276,
+      "final_portfolio": 113854.72292600916
+    }
   }
 }

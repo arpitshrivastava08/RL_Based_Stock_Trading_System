@@ -1,17 +1,90 @@
+"""
+ensemble.py — Weighted-vote ensemble over the four RL agents.
 
-import os
+Each agent votes for HOLD / BUY / SELL; its vote counts with its weight. The
+action with the largest total weight wins and that total is the confidence.
+
+Weights come from (in priority order) an explicit argument, the file written
+by the retrainer (models/ensemble_weights.json), or config defaults, and are
+renormalized over the agents that actually loaded.
+"""
+
 import json
-import numpy as np
-from typing import Dict, Optional, Tuple, Any
+import os
+from typing import Any, Dict, Optional, Tuple
 
-from logger import get_logger
+import numpy as np
+
 from config import config
-from env import StockTradingEnv, ACTION_NAMES, HOLD, BUY, SELL
+from env import ACTION_NAMES, BUY, HOLD, SELL, StockTradingEnv
+from logger import get_logger
 
 logger = get_logger(__name__)
 
-# Path where retrain.py saves updated weights
-WEIGHTS_FILE = os.path.join(config.train.models_dir, "ensemble_weights.json")
+AGENT_NAMES = ["ppo", "dqn", "ddqn", "a2c"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WEIGHT HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_weights(path: str = None) -> Dict[str, float]:
+    """Persisted weights merged over config defaults (so no agent goes missing)."""
+    path = path or config.ensemble.weights_file
+    weights = dict(config.ensemble.weights)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            weights.update({k: float(v) for k, v in saved.items() if k in AGENT_NAMES})
+        except Exception as e:
+            logger.warning(f"Could not load ensemble weights from {path}: {e}")
+    return weights
+
+
+def save_weights(weights: Dict[str, float], path: str = None) -> None:
+    path = path or config.ensemble.weights_file
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({k: round(float(v), 6) for k, v in weights.items()}, f, indent=2)
+
+
+def weights_from_sharpe(
+    sharpe_scores: Dict[str, float],
+    previous: Optional[Dict[str, float]] = None,
+    temperature: float = 2.0,
+) -> Dict[str, float]:
+    """
+    Turn per-agent Sharpe ratios into ensemble weights with a softmax.
+
+    Agents that were not re-evaluated keep their previous share. Every agent
+    keeps at least config.ensemble.min_weight so none is silenced for good.
+    """
+    previous = dict(previous or load_weights())
+    if not sharpe_scores:
+        return previous
+
+    names = list(sharpe_scores)
+    # Sharpe on a few validation days is noisy; clipping keeps one lucky
+    # agent from taking the whole ensemble.
+    s = np.array([np.clip(sharpe_scores[n], -3.0, 3.0) for n in names], dtype=float)
+    soft = np.exp((s - s.max()) / temperature)
+    soft /= soft.sum()
+
+    # Share of the total weight currently held by the re-evaluated agents
+    prev_total = sum(previous.get(n, 0.0) for n in AGENT_NAMES) or 1.0
+    evaluated_share = sum(previous.get(n, 0.0) for n in names) / prev_total
+    if evaluated_share <= 0:
+        evaluated_share = len(names) / len(AGENT_NAMES)
+
+    new = {n: previous.get(n, 0.0) / prev_total for n in AGENT_NAMES if n not in names}
+    for n, w in zip(names, soft):
+        new[n] = w * evaluated_share
+
+    # Guarantee the floor exactly: w = floor + (1 - n*floor) * share
+    floor = min(config.ensemble.min_weight, 1.0 / len(new))
+    total = sum(new.values()) or 1.0
+    return {k: float(floor + (1 - len(new) * floor) * v / total) for k, v in new.items()}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -19,78 +92,53 @@ WEIGHTS_FILE = os.path.join(config.train.models_dir, "ensemble_weights.json")
 # ─────────────────────────────────────────────────────────────────────────────
 
 class EnsembleEngine:
-   
 
-    def __init__(
-        self,
-        models: Dict[str, Any],
-        weights: Optional[Dict[str, float]] = None,
-    ):
-      
+    def __init__(self, models: Dict[str, Any], weights: Optional[Dict[str, float]] = None):
+        if not models:
+            raise ValueError("EnsembleEngine needs at least one model")
         self.models = models
+        self.weights = dict(weights) if weights is not None else load_weights()
 
-        # Priority: explicit weights → persisted weights → config defaults
-        if weights is not None:
-            self.weights = weights
-        else:
-            self.weights = self._load_persisted_weights() or config.ensemble.weights
-
-        # Validate weights sum to ~1.0
-        total = sum(self.weights.get(k, 0.0) for k in self.models)
-        if total < 0.01:
-            raise ValueError(
-                "Ensemble weights sum to ~0. Check model names match weight keys."
-            )
-
-        # Normalize weights (in case not all models are loaded)
-        active = {k: self.weights.get(k, 0.0) for k in self.models if k in self.weights}
-        total_active = sum(active.values())
-        self.active_weights = {k: v / total_active for k, v in active.items()}
+        active = {k: max(0.0, float(self.weights.get(k, 0.0))) for k in self.models}
+        total = sum(active.values())
+        if total < 1e-9:
+            logger.warning("Ensemble weights are all zero for loaded models; using equal weights.")
+            active = {k: 1.0 for k in self.models}
+            total = float(len(active))
+        self.active_weights = {k: v / total for k, v in active.items()}
 
         logger.info(
-            f"Ensemble initialized with {len(self.models)} agents: "
-            f"{list(self.models.keys())}"
+            f"Ensemble initialized with {len(self.models)} agents | weights: "
+            + ", ".join(f"{k}={v:.2f}" for k, v in self.active_weights.items())
         )
-        logger.info(f"Normalized weights: {self.active_weights}")
 
-    def predict(
-        self,
-        obs: np.ndarray,
-        deterministic: bool = True,
-    ) -> Tuple[int, float, Dict]:
-      
+    def predict(self, obs: np.ndarray, deterministic: bool = True) -> Tuple[int, float, Dict]:
         vote_scores = {HOLD: 0.0, BUY: 0.0, SELL: 0.0}
         agent_actions = {}
 
         for name, model in self.models.items():
             weight = self.active_weights.get(name, 0.0)
-            if weight == 0.0:
+            if weight <= 0.0:
                 continue
-
             try:
                 action, _ = model.predict(obs, deterministic=deterministic)
-                action = int(np.asarray(action).flatten()[0])
-                action = max(HOLD, min(SELL, action))
-
+                action = int(np.clip(int(np.asarray(action).flatten()[0]), HOLD, SELL))
                 agent_actions[name] = {
-                    "action": action,
-                    "action_name": ACTION_NAMES[action],
-                    "weight": weight,
+                    "action": action, "action_name": ACTION_NAMES[action], "weight": weight,
                 }
-                vote_scores[action] += weight
-
             except Exception as e:
-                logger.warning(f"Agent '{name}' prediction failed: {e}. Defaulting to HOLD.")
+                logger.warning(f"Agent '{name}' prediction failed: {e}. Counting as HOLD.")
+                action = HOLD
                 agent_actions[name] = {
-                    "action": HOLD,
-                    "action_name": "HOLD",
-                    "weight": weight,
-                    "error": str(e),
+                    "action": HOLD, "action_name": "HOLD", "weight": weight, "error": str(e),
                 }
-                vote_scores[HOLD] += weight
+            vote_scores[action] += weight
 
-        # Final decision: highest weighted vote wins
-        final_action = max(vote_scores, key=vote_scores.get)
+        # Highest weighted vote wins. Any tie (incl. BUY vs SELL) resolves to
+        # HOLD: conflicting signals are not a reason to trade.
+        top = max(vote_scores.values())
+        leaders = [a for a, v in vote_scores.items() if abs(v - top) < 1e-9]
+        final_action = leaders[0] if len(leaders) == 1 else HOLD
         confidence = vote_scores[final_action]
 
         breakdown = {
@@ -99,147 +147,77 @@ class EnsembleEngine:
             "final_action": ACTION_NAMES[final_action],
             "confidence": round(confidence, 4),
         }
-
-        logger.debug(
-            f"Ensemble vote: HOLD={vote_scores[0]:.3f} "
-            f"BUY={vote_scores[1]:.3f} "
-            f"SELL={vote_scores[2]:.3f} "
-            f"→ {ACTION_NAMES[final_action]} (conf={confidence:.3f})"
-        )
-
         return final_action, confidence, breakdown
 
-    def update_weights_from_sharpe(
-        self,
-        sharpe_scores: Dict[str, float],
-    ):
-      
-        min_weight = 0.05  # Floor so no agent gets completely ignored
-
-        min_sharpe = min(sharpe_scores.values())
-        shifted = {k: max(0.01, v - min_sharpe) for k, v in sharpe_scores.items()}
-        total = sum(shifted.values())
-
-        new_weights = {}
-        for name in self.models:
-            if name in shifted:
-                raw = shifted[name] / total
-                new_weights[name] = max(min_weight, raw)
-
-        total_new = sum(new_weights.values())
-        self.active_weights = {k: v / total_new for k, v in new_weights.items()}
-
+    def update_weights_from_sharpe(self, sharpe_scores: Dict[str, float]) -> Dict[str, float]:
+        """Recompute weights from Sharpe ratios and apply them to this engine."""
+        self.weights = weights_from_sharpe(sharpe_scores, previous=self.weights)
+        active = {k: self.weights.get(k, 0.0) for k in self.models}
+        total = sum(active.values()) or 1.0
+        self.active_weights = {k: v / total for k, v in active.items()}
         logger.info(f"Ensemble weights updated from Sharpe ratios: {self.active_weights}")
-
-    def evaluate_agents(
-        self,
-        env: StockTradingEnv,
-        n_episodes: int = 3,
-    ) -> Dict[str, Dict]:
-        """
-        Run each agent independently and compute their performance metrics.
-        Used for dynamic weight adjustment.
-        """
-        results = {}
-
-        for name, model in self.models.items():
-            logger.info(f"Evaluating agent: {name}")
-            all_metrics = []
-
-            for ep in range(n_episodes):
-                obs, _ = env.reset()
-                done = False
-
-                while not done:
-                    action, _ = model.predict(obs, deterministic=True)
-                    obs, _, terminated, truncated, _ = env.step(int(action))
-                    done = terminated or truncated
-
-                metrics = env.compute_metrics()
-                all_metrics.append(metrics)
-
-            avg = {
-                k: np.mean([m[k] for m in all_metrics if k in m])
-                for k in ["total_return", "sharpe_ratio", "max_drawdown", "win_rate"]
-            }
-            results[name] = avg
-            logger.info(
-                f"  {name}: Sharpe={avg['sharpe_ratio']:.2f}, "
-                f"Return={avg['total_return']:.2%}"
-            )
-
-        return results
-
-    @staticmethod
-    def _load_persisted_weights() -> Optional[Dict[str, float]]:
-        """
-        Load weights saved by the retrainer after last end-of-day update.
-        Returns None if no persisted weights exist yet.
-        """
-        if os.path.exists(WEIGHTS_FILE):
-            try:
-                with open(WEIGHTS_FILE, "r") as f:
-                    weights = json.load(f)
-                logger.info(f"Loaded persisted ensemble weights from {WEIGHTS_FILE}")
-                return weights
-            except Exception as e:
-                logger.warning(f"Could not load persisted weights: {e}")
-        return None
+        return self.weights
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# MODEL LOADER — loads all saved models from disk
+# MODEL LOADING
 # ─────────────────────────────────────────────────────────────────────────────
 
 def load_all_models(env: StockTradingEnv) -> Dict[str, Any]:
     """
-    Load all trained RL models from disk.
+    Load every trained agent found in config.train.models_dir.
 
-    Returns dict with only models that exist (graceful partial loading).
-    This allows running the ensemble even if not all models are trained.
+    Agents whose observation size doesn't match the current environment
+    (i.e. trained with an older feature set) are skipped with a warning.
     """
     from train_dqn import DoubleDQNAgent, load_dqn
-    from train_ppo import load_ppo, load_a2c
+    from train_ppo import load_a2c, load_ppo
 
     models_dir = config.train.models_dir
-    models = {}
+    expected_dim = env.observation_space.shape[0]
+    models: Dict[str, Any] = {}
 
-    def try_load(name, loader_fn, path):
-        if os.path.exists(path) or os.path.exists(path + ".zip"):
-            try:
-                models[name] = loader_fn(path, env)
-                logger.info(f"✓ Loaded {name}")
-            except Exception as e:
-                logger.warning(f"✗ Failed to load {name}: {e}")
-        else:
-            logger.warning(f"✗ {name} model not found at {path}")
+    def check_dim(name: str, dim: int) -> bool:
+        if dim != expected_dim:
+            logger.warning(
+                f"Skipping {name}: trained on {dim}-dim states, current env has "
+                f"{expected_dim}. Retrain with `python src/train_all.py`."
+            )
+            return False
+        return True
 
-    try_load("ppo",  load_ppo,  os.path.join(models_dir, "ppo_stock"))
-    try_load("a2c",  load_a2c,  os.path.join(models_dir, "a2c_stock"))
-    try_load("dqn",  load_dqn,  os.path.join(models_dir, "dqn_stock"))
+    for name, loader in (("ppo", load_ppo), ("a2c", load_a2c), ("dqn", load_dqn)):
+        path = os.path.join(models_dir, f"{name}_stock")
+        if not os.path.exists(path + ".zip"):
+            logger.warning(f"{name} model not found at {path}.zip")
+            continue
+        try:
+            model = loader(path, env)
+            if check_dim(name, model.observation_space.shape[0]):
+                models[name] = model
+                logger.info(f"Loaded {name}")
+        except Exception as e:
+            logger.warning(f"Failed to load {name}: {e}")
 
     ddqn_path = os.path.join(models_dir, "ddqn_stock.pt")
     if os.path.exists(ddqn_path):
         try:
-            models["ddqn"] = DoubleDQNAgent.load(ddqn_path)
-            logger.info("✓ Loaded ddqn")
+            agent = DoubleDQNAgent.load(ddqn_path)
+            if check_dim("ddqn", agent.state_dim):
+                models["ddqn"] = agent
+                logger.info("Loaded ddqn")
         except Exception as e:
-            logger.warning(f"✗ Failed to load ddqn: {e}")
+            logger.warning(f"Failed to load ddqn: {e}")
+    else:
+        logger.warning(f"ddqn model not found at {ddqn_path}")
 
     if not models:
-        logger.error("No models loaded! Please train models first.")
+        logger.error("No models loaded! Train them first: python src/train_all.py")
     else:
-        logger.info(f"Loaded {len(models)} models: {list(models.keys())}")
-
+        logger.info(f"Loaded {len(models)} models: {list(models)}")
     return models
 
 
 def build_ensemble(env: StockTradingEnv) -> Optional[EnsembleEngine]:
-    """
-    Convenience function: load all models and return ensemble.
-    Returns None if no models are available.
-    """
     models = load_all_models(env)
-    if not models:
-        return None
-    return EnsembleEngine(models)
+    return EnsembleEngine(models) if models else None

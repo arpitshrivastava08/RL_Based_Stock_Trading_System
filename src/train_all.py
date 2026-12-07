@@ -1,282 +1,267 @@
 """
-train_all.py — Master Training Script
+train_all.py — Master training script.
 
-Trains all 4 RL agents in sequence:
-  1. DQN    (stable-baselines3)
-  2. DDQN   (custom implementation)
-  3. PPO    (stable-baselines3)
-  4. A2C    (stable-baselines3)
+Initial training (default):
+  1. Load the full intraday history for the ticker (local archive, refreshed
+     from Yahoo Finance when online).
+  2. Compute features; split chronologically into
+     train (70%) / validation (10%) / test (20%).
+  3. Fit observation-normalization stats on the TRAIN split only and save
+     them to models/obs_norm.json.
+  4. Train DQN, DDQN, PPO and A2C from scratch on random-start episodes.
+  5. Set ensemble weights from each agent's Sharpe on the VALIDATION split.
+  6. Backtest every agent and the ensemble on the untouched TEST split
+     against Buy & Hold; save models/backtest_results.json.
 
-Then evaluates each agent and updates ensemble weights.
-
-Supports two modes:
-  1. INITIAL TRAINING (default):
-     Trains all agents from scratch on historical data.
-     Use this once at the start.
-
-  2. RETRAIN (--retrain flag):
-     Runs the sliding window retrainer.
-     Use this at end of each trading day to update models with new data.
-     Much faster than initial training (~20k steps vs 100k).
+Retrain (--retrain): delegates to retrain.SlidingWindowRetrainer.
 
 Usage:
-  # Initial training:
-  python src/train_all.py --ticker RELIANCE.NS --timesteps 100000
-
-  # End-of-day retrain (sliding window):
-  python src/train_all.py --ticker ^NSEI --retrain
-
-  # Force retrain even without enough new bars:
-  python src/train_all.py --ticker ^NSEI --retrain --force
-
-  # Quick test run:
-  python src/train_all.py --ticker ^NSEI --timesteps 50000 --quick
+  python src/train_all.py                               # ^NSEI, 100k steps
+  python src/train_all.py --ticker RELIANCE.NS --timesteps 200000
+  python src/train_all.py --quick                       # 10k steps smoke test
+  python src/train_all.py --skip ddqn                   # skip an agent
+  python src/train_all.py --retrain [--force]           # end-of-day retrain
 """
 
+import argparse
 import os
 import sys
-import argparse
-import json
 import time
+from typing import Dict, List, Optional, Tuple
+
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import config
-from logger import get_logger
-from data_loader import StockDataLoader
-from features import FeatureEngineer
-from sentiment import SentimentAnalyzer
-from env import StockTradingEnv
-from train_dqn import train_dqn, train_ddqn
-from train_ppo import train_ppo, train_a2c
-from backtest import Backtester
+from backtest import Backtester  # noqa: E402
+from config import config  # noqa: E402
+from data_loader import StockDataLoader  # noqa: E402
+from ensemble import EnsembleEngine, save_weights, weights_from_sharpe  # noqa: E402
+from env import NormStats, StockTradingEnv  # noqa: E402
+from features import FeatureEngineer  # noqa: E402
+from logger import get_logger  # noqa: E402
 
 logger = get_logger(__name__)
 
+AGENTS = ["dqn", "ddqn", "ppo", "a2c"]
 
-def prepare_data(ticker: str, period: str = "2y", interval: str = None) -> tuple:
-    """Load data, compute features, get sentiment scores."""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DATA
+# ─────────────────────────────────────────────────────────────────────────────
+
+def training_sentiment(n: int, seed: int = None) -> List[float]:
+    """
+    Per-bar sentiment used while training.
+
+    There is no historical news archive aligned with the 5-minute bars, so the
+    sentiment channel is filled with random values in [-1, 1] (when
+    config.train.sentiment_augmentation is on) or zeros. Either way the agent
+    cannot learn a spurious link between *today's* headline score and two
+    years of past prices — the old code copied today's score onto every
+    historical bar. Live sentiment affects decisions through the risk
+    manager's sentiment gate.
+    """
+    if not config.train.sentiment_augmentation:
+        return [0.0] * n
+    rng = np.random.default_rng(config.train.seed if seed is None else seed)
+    return rng.uniform(-1.0, 1.0, n).astype(np.float32).tolist()
+
+
+def prepare_data(ticker: str, interval: str = None, refresh: bool = True) -> pd.DataFrame:
+    """Full feature-engineered history for `ticker`."""
     logger.info(f"=== DATA PREPARATION: {ticker} ===")
-
-    loader = StockDataLoader()
-    raw = loader.load(ticker, period, interval=interval)
-    if raw.empty:
-        raise RuntimeError(f"No data loaded for {ticker}")
-
-    fe = FeatureEngineer()
-    df = fe.compute_all(raw)
-    logger.info(f"Features computed: {df.shape}")
-
-    analyzer = SentimentAnalyzer()
-    base_score = analyzer.get_score(ticker)
-
-    np.random.seed(42)
-    noise = np.random.normal(0, 0.05, len(df))
-    sentiment_scores = np.clip(base_score + noise, -1, 1).tolist()
-    logger.info(f"Sentiment scores: mean={np.mean(sentiment_scores):.3f}")
-
-    return df, sentiment_scores
+    raw = StockDataLoader().load_history(ticker, interval=interval, refresh=refresh)
+    df = FeatureEngineer().compute_all(raw)
+    logger.info(f"Feature rows: {len(df)} ({df.index.min()} -> {df.index.max()})")
+    return df
 
 
-def train_test_split(df: pd.DataFrame, sentiment_scores: list, split: float = 0.8):
-    """Split data into train/test sets."""
+def chronological_split(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Train / validation / test, in time order (no shuffling, no overlap)."""
     n = len(df)
-    split_idx = int(n * split)
-
-    train_df = df.iloc[:split_idx].reset_index(drop=True)
-    test_df = df.iloc[split_idx:].reset_index(drop=True)
-
-    train_sent = sentiment_scores[:split_idx]
-    test_sent = sentiment_scores[split_idx:]
-
-    logger.info(f"Train: {len(train_df)} rows | Test: {len(test_df)} rows")
-    return train_df, test_df, train_sent, test_sent
+    i_val = int(n * config.backtest.train_split)
+    i_test = int(n * (config.backtest.train_split + config.backtest.val_split))
+    parts = df.iloc[:i_val], df.iloc[i_val:i_test], df.iloc[i_test:]
+    for label, part in zip(("Train", "Validation", "Test"), parts):
+        logger.info(f"{label}: {len(part)} bars ({part.index.min()} -> {part.index.max()})")
+    return parts
 
 
-def run_backtest(test_df: pd.DataFrame, test_sent: list, models: dict):
-    """Run backtest comparison on test data."""
-    logger.info("=== BACKTESTING ===")
+def make_train_env(train_df: pd.DataFrame, norm: NormStats) -> StockTradingEnv:
+    episode = min(config.env.train_episode_length, len(train_df) - 1)
+    return StockTradingEnv(
+        train_df, training_sentiment(len(train_df)), norm_stats=norm,
+        random_start=True, episode_length=episode,
+    )
 
-    test_env = StockTradingEnv(test_df, test_sent)
-    backtester = Backtester(test_env)
 
-    bh = backtester.run_buy_and_hold()
+def make_test_env(test_df: pd.DataFrame, norm: NormStats) -> StockTradingEnv:
+    # Neutral sentiment for evaluation: no historical sentiment exists.
+    return StockTradingEnv(test_df, None, norm_stats=norm)
 
-    results = {"buy_hold": bh}
-    for name, model in models.items():
-        r = backtester.run(model, label=name)
-        results[name] = r
 
-    comparison = backtester.compare(models)
-    logger.info("\n" + comparison.to_string(index=False))
+# ─────────────────────────────────────────────────────────────────────────────
+# BACKTEST + WEIGHTS
+# ─────────────────────────────────────────────────────────────────────────────
 
-    os.makedirs(config.train.models_dir, exist_ok=True)
-    summary = {
-        k: {
-            "total_return": v.get("total_return", 0),
-            "sharpe_ratio": v.get("sharpe_ratio", 0),
-            "max_drawdown": v.get("max_drawdown", 0),
-        }
-        for k, v in results.items()
-    }
-    with open(os.path.join(config.train.models_dir, "backtest_results.json"), "w") as f:
-        json.dump(summary, f, indent=2)
-    logger.info(f"Backtest results saved.")
+def evaluate_and_save(
+    val_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    norm: NormStats,
+    models: Dict[str, object],
+    meta: Optional[dict] = None,
+    update_weights: bool = True,
+) -> Dict[str, Dict]:
+    """
+    Weight the ensemble by validation Sharpe, then backtest every agent and
+    the ensemble on the test split. Saves results and weights.
+    """
+    logger.info("=== VALIDATION (ensemble weighting) ===")
+    val_results = Backtester(make_test_env(val_df, norm)).run_all(models, include_buy_hold=False)
+    sharpe = {k: val_results[k]["sharpe_ratio"] for k in models}
+    weights = weights_from_sharpe(sharpe)
+    if update_weights:
+        save_weights(weights)
+        logger.info("Ensemble weights saved: " + ", ".join(f"{k}={v:.2f}" for k, v in weights.items()))
 
+    logger.info("=== BACKTEST (held-out test data) ===")
+    backtester = Backtester(make_test_env(test_df, norm))
+    results = backtester.run_all(models, include_buy_hold=True)
+
+    if len(models) > 1:
+        ensemble = EnsembleEngine(models, weights=weights)
+        results["ensemble"] = backtester.run(ensemble, label="ensemble")
+
+    logger.info("\n" + Backtester.comparison_table(results).to_string(index=False))
+
+    meta = dict(meta or {})
+    meta.update({
+        "test_bars": len(test_df),
+        "test_start": str(test_df.index.min()),
+        "test_end": str(test_df.index.max()),
+        "validation_sharpe": {k: round(v, 3) for k, v in sharpe.items()},
+        "ensemble_weights": {k: round(v, 4) for k, v in weights.items()},
+    })
+    Backtester.export(results, meta=meta)
     return results
 
 
-def run_initial_training(args):
-    """Full initial training from scratch."""
+# ─────────────────────────────────────────────────────────────────────────────
+# TRAINING
+# ─────────────────────────────────────────────────────────────────────────────
+
+def train_agent(name: str, env: StockTradingEnv, timesteps: int, finetune: bool = False):
+    from train_dqn import train_ddqn, train_dqn
+    from train_ppo import train_a2c, train_ppo
+
+    if name == "dqn":
+        return train_dqn(env, timesteps, finetune=finetune)
+    if name == "ppo":
+        return train_ppo(env, timesteps, finetune=finetune)
+    if name == "a2c":
+        return train_a2c(env, timesteps, finetune=finetune)
+    if name == "ddqn":
+        return train_ddqn(env, timesteps)
+    raise ValueError(f"Unknown agent: {name}")
+
+
+def run_initial_training(args) -> Dict[str, Dict]:
     logger.info("=" * 60)
-    logger.info("INITIAL TRAINING MODE")
+    logger.info("INITIAL TRAINING")
+    logger.info(f"Ticker: {args.ticker} | Interval: {args.interval} | Timesteps: {args.timesteps}")
     logger.info("=" * 60)
-    logger.info(
-        f"Ticker: {args.ticker} | Period: {args.period} | Interval: {args.interval} | Timesteps: {args.timesteps}"
-    )
+    start = time.time()
 
-    start_time = time.time()
+    df = prepare_data(args.ticker, args.interval, refresh=not args.offline)
+    train_df, val_df, test_df = chronological_split(df)
 
-    df, sentiment_scores = prepare_data(args.ticker, args.period, args.interval)
-    train_df, test_df, train_sent, test_sent = train_test_split(df, sentiment_scores)
+    norm = NormStats.from_df(train_df)
+    norm.save()
+    logger.info(f"Normalization stats saved to {config.train.norm_stats_file}")
 
-    train_env = StockTradingEnv(train_df, train_sent)
-
-    trained_models = {}
+    train_env = make_train_env(train_df, norm)
     os.makedirs(config.train.models_dir, exist_ok=True)
 
-    training_tasks = [
-        ("DQN",  "dqn",  lambda: train_dqn(train_env,  args.timesteps)),
-        ("DDQN", "ddqn", lambda: train_ddqn(train_env, args.timesteps)),
-        ("PPO",  "ppo",  lambda: train_ppo(train_env,  args.timesteps)),
-        ("A2C",  "a2c",  lambda: train_a2c(train_env,  args.timesteps)),
-    ]
-
-    for display_name, key, train_fn in training_tasks:
-        if key in args.skip:
-            logger.info(f"Skipping {display_name} (--skip {key})")
+    trained = {}
+    for name in AGENTS:
+        if name in args.skip:
+            logger.info(f"Skipping {name.upper()}")
             continue
-
-        logger.info(f"\n{'-'*40}")
-        logger.info(f"Training {display_name}...")
-        logger.info(f"{'-'*40}")
-
+        logger.info("-" * 40)
+        t0 = time.time()
         try:
-            t0 = time.time()
-            model = train_fn()
-            elapsed = time.time() - t0
-            trained_models[key] = model
-            logger.info(f"[OK] {display_name} trained in {elapsed/60:.1f} minutes")
+            trained[name] = train_agent(name, train_env, args.timesteps)
+            logger.info(f"[OK] {name.upper()} trained in {(time.time() - t0) / 60:.1f} min")
         except Exception as e:
-            logger.error(f"[FAIL] {display_name} training failed: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.error(f"[FAIL] {name.upper()} training failed: {e}", exc_info=True)
 
-    if trained_models:
-        logger.info(f"\n{'-'*40}")
-        logger.info("Running backtest on held-out test data...")
+    if not trained:
+        logger.error("No agent trained successfully.")
+        return {}
 
-        try:
-            backtest_results = run_backtest(test_df, test_sent, trained_models)
+    results = evaluate_and_save(val_df, test_df, norm, trained, meta={
+        "ticker": args.ticker,
+        "mode": "initial",
+        "timesteps": args.timesteps,
+        "train_bars": len(train_df),
+    })
 
-            # After initial training, record the bar count so the retrainer
-            # knows how much data was in scope during this training run
-            from retrain import RetrainState
-            raw_len = len(StockDataLoader().load(args.ticker, args.period, interval=args.interval))
-            RetrainState().update(args.ticker, raw_len, {})
-            logger.info(f"Retrain state initialized: {raw_len} bars recorded")
+    from retrain import RetrainState
+    RetrainState().update(args.ticker, str(df.index.max()),
+                          {k: {"sharpe_ratio": v["sharpe_ratio"],
+                               "total_return": v["total_return"]} for k, v in results.items()})
 
-        except Exception as e:
-            logger.error(f"Backtest failed: {e}")
-
-    total_time = time.time() - start_time
-    logger.info(f"\n{'='*60}")
-    logger.info(f"INITIAL TRAINING COMPLETE")
-    logger.info(f"Total time: {total_time/60:.1f} minutes")
-    logger.info(f"Models trained: {list(trained_models.keys())}")
-    logger.info(f"Models saved in: {config.train.models_dir}")
-    logger.info(f"{'='*60}")
-    logger.info("\nNext steps:")
-    logger.info("  1. Run the dashboard:  streamlit run src/app.py")
-    logger.info("  2. Retrain at day end: python src/train_all.py --retrain")
-
-
-def run_retrain(args):
-    """
-    Sliding window end-of-day retraining.
-    Delegates to retrain.SlidingWindowRetrainer.
-    """
     logger.info("=" * 60)
-    logger.info("SLIDING WINDOW RETRAIN MODE")
+    logger.info(f"TRAINING COMPLETE in {(time.time() - start) / 60:.1f} min | "
+                f"models: {list(trained)} | saved in {config.train.models_dir}")
+    logger.info("Next: streamlit run app.py")
     logger.info("=" * 60)
+    return results
 
+
+def run_retrain(args) -> dict:
     from retrain import SlidingWindowRetrainer
 
-    timesteps = args.timesteps if hasattr(args, "timesteps") and args.timesteps else None
-    agents = args.skip  # --skip flag repurposed as exclusion list
-    # Build list of agents to train (exclude skipped ones)
-    all_agents = config.retrain.retrain_agents
-    agents_to_train = [a for a in all_agents if a not in (args.skip or [])]
-
-    retrainer = SlidingWindowRetrainer()
-    result = retrainer.run(
-        ticker=args.ticker,
-        period=args.period,
-        force=args.force if hasattr(args, "force") else False,
-        timesteps=timesteps,
-        agents=agents_to_train,
+    agents = [a for a in config.retrain.retrain_agents if a not in args.skip]
+    result = SlidingWindowRetrainer().run(
+        ticker=args.ticker, force=args.force, timesteps=args.timesteps,
+        agents=agents, refresh=not args.offline,
     )
-
     if result.get("success"):
-        logger.info(f"\n{'='*60}")
-        logger.info("RETRAIN COMPLETE")
-        logger.info(f"  Agents trained: {result['agents_trained']}")
-        logger.info(f"  Window used   : {result['window_used']} bars")
-        logger.info(f"  Elapsed       : {result['elapsed_sec']:.1f}s")
-        logger.info(f"\nBacktest Results:")
-        for agent, metrics in result.get("backtest_metrics", {}).items():
-            logger.info(
-                f"  {agent:6s}: Return={metrics.get('total_return', 0):.2%} | "
-                f"Sharpe={metrics.get('sharpe_ratio', 0):.3f}"
-            )
-        logger.info(f"{'='*60}")
-        logger.info("\nModels updated. Restart the dashboard to use new weights.")
-        logger.info("(Or click 'Reload Models' in the dashboard sidebar.)")
+        logger.info(f"RETRAIN COMPLETE | agents={result['agents_trained']} | "
+                    f"window={result['window_used']} bars | {result['elapsed_sec']:.0f}s")
     else:
-        logger.error(f"Retrain failed: {result.get('error')}")
+        logger.error(f"Retrain did not run: {result.get('error')}")
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description="Train all RL trading agents")
-    parser.add_argument("--ticker", default="^NSEI", help="Stock symbol to train on")
-    parser.add_argument("--period", default="2y", help="Historical data period")
-    parser.add_argument("--interval", default=config.data.default_interval,
-                        help="Data interval, for example 5m or 1d")
-    parser.add_argument("--timesteps", type=int, default=100_000,
-                        help="Training timesteps (initial) or retrain timesteps")
-    parser.add_argument("--quick", action="store_true",
-                        help="Quick run with 10k timesteps")
-    parser.add_argument("--skip", nargs="+", default=[],
-                        help="Agents to skip: dqn ddqn ppo a2c")
+    parser.add_argument("--ticker", default=config.data.default_ticker)
+    parser.add_argument("--interval", default=config.data.default_interval)
+    parser.add_argument("--timesteps", type=int, default=None,
+                        help=f"Training steps per agent (default {config.train.timesteps:,}; "
+                             f"retrain default {config.retrain.retrain_timesteps:,})")
+    parser.add_argument("--quick", action="store_true", help="10k-step smoke test")
+    parser.add_argument("--skip", nargs="+", default=[], choices=AGENTS,
+                        help="Agents to skip")
     parser.add_argument("--retrain", action="store_true",
-                        help="Run sliding window end-of-day retraining instead of full training")
+                        help="Sliding-window fine-tuning instead of full training")
     parser.add_argument("--force", action="store_true",
-                        help="Force retrain even without enough new bars (retrain mode only)")
-
+                        help="Retrain even without enough new bars")
+    parser.add_argument("--offline", action="store_true",
+                        help="Use the local data archive only (no download)")
     args = parser.parse_args()
 
     if args.quick:
         args.timesteps = 10_000
-        logger.info("Quick mode: 10k timesteps")
-
     if args.retrain:
-        # If retrain mode and no explicit timesteps, use retrain config
-        if not any("--timesteps" in s for s in sys.argv):
-            args.timesteps = config.retrain.retrain_timesteps
+        args.timesteps = args.timesteps or config.retrain.retrain_timesteps
         run_retrain(args)
     else:
+        args.timesteps = args.timesteps or config.train.timesteps
         run_initial_training(args)
 
 

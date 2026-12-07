@@ -9,13 +9,15 @@ Indicators Computed:
   Bollinger Bands   — Volatility: band breakout detection
   ATR(14)           — Volatility: used for stop-loss / position sizing
 
-All indicators are computed using the `ta` library or manual numpy/pandas
-implementations for transparency.
+All indicators are implemented directly with pandas/numpy for transparency
+(no external TA library). On top of the raw indicators, scale-free "state
+features" (returns, ratios, normalized oscillators) are derived for the RL
+observation so that the agent's inputs do not depend on the price level.
 """
 
 import pandas as pd
 import numpy as np
-from typing import Optional
+
 
 from logger import get_logger
 from config import config
@@ -58,10 +60,12 @@ class FeatureEngineer:
         df = self._add_ema(df)
         df = self._add_bollinger_bands(df)
         df = self._add_atr(df)
+        df = self._add_state_features(df)
 
         # Drop rows that have NaN due to indicator lookback periods
         before = len(df)
-        df.dropna(inplace=True)
+        df.replace([np.inf, -np.inf], np.nan, inplace=True)
+        df.dropna(subset=INDICATOR_COLUMNS + FEATURE_COLUMNS, inplace=True)
         after = len(df)
         logger.info(f"Indicators computed. Dropped {before - after} NaN rows. Final shape: {df.shape}")
 
@@ -92,7 +96,10 @@ class FeatureEngineer:
         avg_loss = loss.ewm(com=w - 1, min_periods=w).mean()
 
         rs = avg_gain / avg_loss.replace(0, np.nan)
-        df["rsi"] = (100 - (100 / (1 + rs))).clip(0, 100)
+        rsi = 100 - (100 / (1 + rs))
+        # avg_loss == 0 means only gains in the window → RSI is 100 by definition
+        rsi = rsi.where(~((avg_loss == 0) & avg_gain.notna()), 100.0)
+        df["rsi"] = rsi.clip(0, 100)
 
         logger.debug(f"RSI({w}): range [{df['rsi'].min():.1f}, {df['rsi'].max():.1f}]")
         return df
@@ -208,6 +215,33 @@ class FeatureEngineer:
         logger.debug(f"ATR({w}): mean={df['atr'].mean():.2f}")
         return df
 
+    # STATE FEATURES — scale-free versions of the indicators for the RL agent
+
+    def _add_state_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Raw indicator levels (Close, EMA, bands, ATR) are in rupees and drift
+        with the market, so a model trained at NIFTY 22,000 sees out-of-range
+        inputs at 25,000. These ratios/returns are stationary and comparable
+        across time and across tickers.
+        """
+        close = df["Close"]
+        ema_s = df[f"ema_{self.cfg.ema_short}"]
+        ema_l = df[f"ema_{self.cfg.ema_long}"]
+        band = (df["bb_high"] - df["bb_low"]).replace(0, np.nan)
+
+        df["ret_1"] = close.pct_change(1)
+        df["ret_6"] = close.pct_change(6)
+        df["ret_12"] = close.pct_change(12)
+        df["rsi_norm"] = df["rsi"] / 100.0 - 0.5
+        df["macd_norm"] = df["macd"] / close
+        df["macd_signal_norm"] = df["macd_signal"] / close
+        df["macd_hist_norm"] = df["macd_hist"] / close
+        df["ema_spread"] = ema_s / ema_l - 1.0
+        df["close_ema_short"] = close / ema_s - 1.0
+        df["bb_pos"] = ((close - df["bb_low"]) / band - 0.5).fillna(0.0)
+        df["atr_norm"] = df["atr"] / close
+        return df
+
  
     # VALIDATION
    
@@ -223,11 +257,10 @@ class FeatureEngineer:
 
 
 
-# FEATURE NAMES — for RL state vector
+# COLUMN NAMES
 
-
-FEATURE_COLUMNS = [
-    "Close",
+# Raw indicators (price units) — used by the dashboard charts.
+INDICATOR_COLUMNS = [
     "rsi",
     "macd",
     "macd_signal",
@@ -241,7 +274,24 @@ FEATURE_COLUMNS = [
     "atr",
 ]
 
-STATE_DIM = len(FEATURE_COLUMNS) + 1  
+# Market part of the RL state vector (all scale-free).
+FEATURE_COLUMNS = [
+    "ret_1",
+    "ret_6",
+    "ret_12",
+    "rsi_norm",
+    "macd_norm",
+    "macd_signal_norm",
+    "macd_hist_norm",
+    "ema_spread",
+    "close_ema_short",
+    "bb_pos",
+    "bb_width",
+    "atr_norm",
+]
+
+# Full state = market features + [position flag, unrealized P&L] + sentiment
+STATE_DIM = len(FEATURE_COLUMNS) + 3
 
 
 _fe = FeatureEngineer()

@@ -1,7 +1,7 @@
 """
-train_dqn.py -- DQN and Double DQN Training  (Improved)
+train_dqn.py -- DQN (stable-baselines3) and an improved Double DQN (PyTorch).
 
-Improvements over original:
+The custom Double DQN adds the following on top of vanilla DQN:
   1. PRIORITIZED EXPERIENCE REPLAY (PER)
        Instead of sampling transitions uniformly at random, PER assigns
        a priority to each transition based on its TD error (how surprising
@@ -30,20 +30,21 @@ Improvements over original:
        helping the agent connect actions to their multi-step consequences.
 
   5. GRADIENT CLIPPING + LR SCHEDULER
-       Original had gradient clipping (kept). Added cosine annealing LR
-       scheduler so learning rate warms up and cools down smoothly.
+       Gradient norm is clipped to 10. A cosine-annealing scheduler decays
+       the learning rate smoothly over the length of the training run.
 
   6. TRAINING METRICS & LOSS HISTORY
        Track mean Q-value, loss per episode, epsilon, buffer size.
        Helps diagnose if training is collapsing or diverging.
 
-  7. SOFT UPDATE ALSO APPLIED TO VANILLA DQN
-       Original vanilla DQN used hard update via SB3. Custom DDQN
-       already had soft update. Now consistent across both.
+  7. SOFT (POLYAK) TARGET UPDATES
+       The custom DDQN blends target weights towards the online network
+       every step (tau = 0.005). The SB3 DQN baseline keeps SB3's standard
+       hard target update every `dqn_target_update_interval` steps.
 
 Architecture (Dueling):
-  Input: 13-dim state vector (normalized indicators + sentiment)
-  Shared: Linear(13->256) -> ReLU -> Linear(256->256) -> ReLU
+  Input: 15-dim state vector (market features + position + sentiment)
+  Shared: Linear(15->256) -> ReLU -> Linear(256->256) -> ReLU
   Value stream:     Linear(256->128) -> ReLU -> Linear(128->1)
   Advantage stream: Linear(256->128) -> ReLU -> Linear(128->3)
   Output: Q(s,a) = V(s) + A(s,a) - mean(A)  [shape: 3]
@@ -61,7 +62,6 @@ from typing import Tuple, Optional, List
 import json
 
 from stable_baselines3 import DQN
-from stable_baselines3.common.callbacks import EvalCallback, CheckpointCallback
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from logger import get_logger
@@ -85,35 +85,43 @@ def train_dqn(
     env: StockTradingEnv,
     timesteps: int = None,
     save_path: str = None,
+    finetune: bool = False,
 ) -> DQN:
     """
-    Train a DQN agent using stable-baselines3.
-    Kept as-is for ensemble compatibility.
+    Train a DQN agent with stable-baselines3.
+
+    A fresh model is built unless `finetune=True` and a checkpoint exists,
+    in which case training continues from that checkpoint.
     """
     timesteps = timesteps or config.train.timesteps
     save_path = save_path or os.path.join(config.train.models_dir, "dqn_stock")
-    os.makedirs(config.train.models_dir, exist_ok=True)
-
-    logger.info(f"Training DQN | timesteps={timesteps}")
-
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
     vec_env = DummyVecEnv([lambda: env])
 
-    model = DQN(
-        policy="MlpPolicy",
-        env=vec_env,
-        learning_rate=config.train.learning_rate,
-        buffer_size=config.train.dqn_buffer_size,
-        learning_starts=1_000,
-        batch_size=config.train.batch_size,
-        gamma=config.train.gamma,
-        target_update_interval=config.train.dqn_target_update_interval,
-        exploration_fraction=config.train.dqn_exploration_fraction,
-        exploration_final_eps=0.05,
-        verbose=1,
-        device="auto",
-    )
+    if finetune and (os.path.exists(save_path + ".zip") or os.path.exists(save_path)):
+        logger.info(f"Fine-tuning DQN from {save_path} for {timesteps} steps")
+        model = DQN.load(save_path, env=vec_env, device="auto")
+        reset = False
+    else:
+        logger.info(f"Training DQN from scratch for {timesteps} steps")
+        model = DQN(
+            policy="MlpPolicy",
+            env=vec_env,
+            learning_rate=config.train.learning_rate,
+            buffer_size=config.train.dqn_buffer_size,
+            learning_starts=min(1_000, max(100, timesteps // 10)),
+            batch_size=config.train.batch_size,
+            gamma=config.train.gamma,
+            target_update_interval=config.train.dqn_target_update_interval,
+            exploration_fraction=config.train.dqn_exploration_fraction,
+            exploration_final_eps=0.05,
+            seed=config.train.seed,
+            verbose=0,
+            device="auto",
+        )
+        reset = True
 
-    model.learn(total_timesteps=timesteps, log_interval=500)
+    model.learn(total_timesteps=timesteps, log_interval=50, reset_num_timesteps=reset)
     model.save(save_path)
     logger.info(f"DQN model saved to {save_path}")
     return model
@@ -206,7 +214,7 @@ class DuelingQNetwork(nn.Module):
     Dueling Network Architecture with NoisyLinear output layers.
 
     Structure:
-      Shared backbone:  13 -> 256 -> 256  (learns shared market representations)
+      Shared backbone:  15 -> 256 -> 256  (learns shared market representations)
       Value stream:     256 -> 128 -> 1   (how good is this market state?)
       Advantage stream: 256 -> 128 -> 3   (how much better is each action?)
 
@@ -471,9 +479,23 @@ class NStepBuffer:
         oldest = self.buffer[0]
         return Transition(oldest.state, oldest.action, n_reward, n_next_state, n_done)
 
-    def flush(self):
-        """Clear buffer (call at episode end to avoid cross-episode contamination)."""
+    def flush(self) -> List[Transition]:
+        """
+        At episode end, emit the n-step transitions for the remaining (n-1)
+        states (which would otherwise be lost), then clear the buffer so no
+        transition spans two episodes.
+        """
+        out = []
+        items = list(self.buffer)
+        for start in range(1, len(items)):
+            n_reward = 0.0
+            for i, t in enumerate(items[start:]):
+                n_reward += (self.gamma ** i) * t.reward
+            last = items[-1]
+            out.append(Transition(items[start].state, items[start].action,
+                                  n_reward, last.next_state, last.done))
         self.buffer.clear()
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -502,7 +524,9 @@ class DoubleDQNAgent:
         n_actions: int = 3,
         n_steps: int = 3,
         noisy_std: float = 0.5,
+        total_timesteps: int = None,
     ):
+        total_timesteps = max(1, int(total_timesteps or config.train.timesteps))
         self.state_dim  = state_dim
         self.n_actions  = n_actions
         self.n_steps    = n_steps
@@ -522,7 +546,7 @@ class DoubleDQNAgent:
         )
         self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer,
-            T_max=config.train.timesteps,
+            T_max=total_timesteps,
             eta_min=1e-5,
         )
 
@@ -531,7 +555,7 @@ class DoubleDQNAgent:
             capacity=config.train.ddqn_buffer_size,
             alpha=0.6,
             beta_start=0.4,
-            beta_frames=config.train.timesteps,
+            beta_frames=total_timesteps,
         )
 
         # N-Step Return Buffer
@@ -592,7 +616,8 @@ class DoubleDQNAgent:
                 nstep_transition.done,
             )
         if done:
-            self.nstep_buffer.flush()
+            for t in self.nstep_buffer.flush():
+                self.replay_buffer.push(t.state, t.action, t.reward, t.next_state, t.done)
 
     def update(self) -> Optional[float]:
         """
@@ -711,18 +736,27 @@ class DoubleDQNAgent:
         logger.info(f"DDQN saved to {path}")
 
     @classmethod
-    def load(cls, path: str) -> "DoubleDQNAgent":
-        """Load saved DDQN agent. Backward compatible with original save format."""
-        checkpoint = torch.load(path, map_location="cpu")
+    def load(cls, path: str, total_timesteps: int = None) -> "DoubleDQNAgent":
+        """
+        Load a saved DDQN agent.
+
+        Args:
+            path: .pt checkpoint written by save()
+            total_timesteps: if given (fine-tuning), the LR schedule and PER
+                beta annealing are restarted over this many steps instead of
+                resuming the finished schedule of the previous run.
+        """
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         agent = cls(
             state_dim=checkpoint["state_dim"],
             n_actions=checkpoint["n_actions"],
             n_steps=checkpoint.get("n_steps", 3),
+            total_timesteps=total_timesteps,
         )
         agent.online_net.load_state_dict(checkpoint["online_net"])
         agent.target_net.load_state_dict(checkpoint["target_net"])
         agent.optimizer.load_state_dict(checkpoint["optimizer"])
-        if "scheduler" in checkpoint:
+        if total_timesteps is None and "scheduler" in checkpoint:
             agent.scheduler.load_state_dict(checkpoint["scheduler"])
         agent.training_steps  = checkpoint.get("training_steps", 0)
         agent.losses          = checkpoint.get("losses", [])
@@ -732,12 +766,12 @@ class DoubleDQNAgent:
 
     def predict(self, state: np.ndarray, deterministic: bool = True) -> Tuple[int, None]:
         """
-        SB3-compatible predict interface -- unchanged from original.
-        Ensemble calls this. Returns (action, None).
+        SB3-compatible predict interface. Ensemble calls this.
+        Returns (action, None).
         """
         self.online_net.eval()
         with torch.no_grad():
-            s = torch.FloatTensor(state).unsqueeze(0).to(self.device)
+            s = torch.as_tensor(np.asarray(state, dtype=np.float32).reshape(1, -1)).to(self.device)
             q_values = self.online_net(s)
             action = q_values.argmax(dim=1).item()
         return action, None
@@ -791,40 +825,49 @@ def train_ddqn(
     )
 
     state_dim = env.observation_space.shape[0]
-    agent     = DoubleDQNAgent(state_dim=state_dim, n_steps=n_steps, noisy_std=noisy_std)
+    torch.manual_seed(config.train.seed)
+    random.seed(config.train.seed)
+    np.random.seed(config.train.seed)
+    agent     = DoubleDQNAgent(state_dim=state_dim, n_steps=n_steps,
+                               noisy_std=noisy_std, total_timesteps=timesteps)
 
-    obs, _         = env.reset()
-    episode_count  = 0
-    episode_reward = 0.0
-    log_interval   = max(1, timesteps // 20)
+    episode_count = run_ddqn_loop(agent, env, timesteps, label="DDQN", seed=config.train.seed)
+    save_ddqn(agent, save_path, episode_count)
+    return agent
+
+
+def run_ddqn_loop(
+    agent: DoubleDQNAgent,
+    env: StockTradingEnv,
+    timesteps: int,
+    label: str = "DDQN",
+    seed: Optional[int] = None,
+) -> int:
+    """Interact with `env` for `timesteps` steps, learning online. Returns episodes run."""
+    obs, _ = env.reset(seed=seed)
+    episode_count = 0
+    log_interval = max(1, timesteps // 20)
 
     for step in range(timesteps):
-        # Step 1: select action (NoisyNet handles exploration automatically)
+        # 1. NoisyNet action selection (exploration is built into the network)
         action = agent.select_action(obs)
-
-        # Step 2: execute in environment
-        next_obs, reward, terminated, truncated, info = env.step(action)
+        # 2. Environment step
+        next_obs, reward, terminated, truncated, _ = env.step(action)
         done = terminated or truncated
-
-        # Steps 3+4: n-step buffer -> prioritized replay buffer
+        # 3-4. n-step buffer -> prioritized replay
         agent.store_transition(obs, action, reward, next_obs, done)
+        # 5-12. gradient update
+        agent.update()
 
-        # Steps 5-12: gradient update
-        loss = agent.update()
-
-        episode_reward += reward
         obs = next_obs
-
         if done:
             obs, _ = env.reset()
-            episode_count  += 1
-            episode_reward  = 0.0
+            episode_count += 1
 
-        # Logging
         if (step + 1) % log_interval == 0:
             stats = agent.get_training_stats()
             logger.info(
-                f"DDQN | Step {step+1}/{timesteps} | "
+                f"{label} | Step {step+1}/{timesteps} | "
                 f"Episodes: {episode_count} | "
                 f"Loss: {stats['mean_loss_100']:.5f} | "
                 f"Mean Q: {stats['mean_q_100']:.3f} | "
@@ -832,19 +875,18 @@ def train_ddqn(
                 f"PER beta: {stats['per_beta']:.3f} | "
                 f"Buffer: {stats['buffer_size']}"
             )
+    return episode_count
 
+
+def save_ddqn(agent: DoubleDQNAgent, save_path: str, episode_count: int = 0) -> None:
+    """Save the agent checkpoint plus a small JSON of training diagnostics."""
     agent.save(save_path)
-    logger.info(f"Improved Double DQN training complete. Saved to {save_path}")
-
-    # Save training stats as JSON for analysis
     stats_path = save_path.replace(".pt", "_stats.json")
-    with open(stats_path, "w") as f:
+    with open(stats_path, "w", encoding="utf-8") as f:
         json.dump({
             "total_steps":    agent.training_steps,
             "total_episodes": episode_count,
             "final_loss":     float(np.mean(agent.losses[-100:]))        if agent.losses        else 0.0,
             "final_mean_q":   float(np.mean(agent.mean_q_values[-100:])) if agent.mean_q_values else 0.0,
         }, f, indent=2)
-    logger.info(f"Training stats saved to {stats_path}")
-
-    return agent
+    logger.info(f"DDQN saved to {save_path} (stats: {stats_path})")

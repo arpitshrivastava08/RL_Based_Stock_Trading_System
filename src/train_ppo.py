@@ -1,117 +1,108 @@
+"""
+train_ppo.py — PPO and A2C agents (stable-baselines3).
+
+`train_ppo` / `train_a2c` always build a fresh model unless `finetune=True`
+is passed explicitly, in which case an existing checkpoint is loaded and
+training continues (used by the sliding-window retrainer).
+"""
+
 import os
-from stable_baselines3 import PPO, A2C
+
+from stable_baselines3 import A2C, PPO
+from stable_baselines3.common.base_class import BaseAlgorithm
 from stable_baselines3.common.vec_env import DummyVecEnv
 
-from logger import get_logger
 from config import config
 from env import StockTradingEnv
+from logger import get_logger
 
 logger = get_logger(__name__)
 
-# ensure model directory exists
-os.makedirs(config.train.models_dir, exist_ok=True)
+
+def _checkpoint_exists(path: str) -> bool:
+    return os.path.exists(path + ".zip") or os.path.exists(path)
+
+
+def _fit(
+    algo_cls,
+    name: str,
+    env: StockTradingEnv,
+    timesteps: int,
+    save_path: str,
+    finetune: bool,
+    build_kwargs: dict,
+    log_interval: int,
+) -> BaseAlgorithm:
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    vec_env = DummyVecEnv([lambda: env])
+
+    if finetune and _checkpoint_exists(save_path):
+        logger.info(f"Fine-tuning {name} from {save_path} for {timesteps} steps")
+        model = algo_cls.load(save_path, env=vec_env, device="auto")
+        reset = False
+    else:
+        logger.info(f"Training {name} from scratch for {timesteps} steps")
+        model = algo_cls(
+            policy="MlpPolicy",
+            env=vec_env,
+            learning_rate=config.train.learning_rate,
+            gamma=config.train.gamma,
+            seed=config.train.seed,
+            verbose=0,
+            device="auto",
+            **build_kwargs,
+        )
+        reset = True
+
+    model.learn(total_timesteps=timesteps, log_interval=log_interval,
+                reset_num_timesteps=reset)
+    model.save(save_path)
+    logger.info(f"{name} model saved at {save_path}")
+    return model
 
 
 def train_ppo(
     env: StockTradingEnv,
     timesteps: int = None,
     save_path: str = None,
-    existing_model_path: str = None,
+    finetune: bool = False,
 ) -> PPO:
-
-    timesteps = timesteps or config.train.timesteps
-    save_path = save_path or os.path.join(config.train.models_dir, "ppo_stock")
-
-    # wrap env for stable-baselines
-    vec_env = DummyVecEnv([lambda: env])
-
-    # check if we are continuing from an existing model
-    load_path = existing_model_path or save_path
-    is_finetune = os.path.exists(load_path + ".zip") or os.path.exists(load_path)
-
-    if is_finetune:
-        logger.info(f"Loading PPO model from {load_path}")
-        model = PPO.load(load_path, env=vec_env, device="auto")
-        model.set_env(vec_env)
-    else:
-        logger.info(f"Training PPO for {timesteps} steps")
-        model = PPO(
-            policy="MlpPolicy",
-            env=vec_env,
-            learning_rate=config.train.learning_rate,
+    return _fit(
+        PPO, "PPO", env,
+        timesteps or config.train.timesteps,
+        save_path or os.path.join(config.train.models_dir, "ppo_stock"),
+        finetune,
+        dict(
             n_steps=config.train.ppo_n_steps,
             batch_size=config.train.batch_size,
             n_epochs=config.train.ppo_n_epochs,
-            gamma=config.train.gamma,
             gae_lambda=0.95,
             clip_range=config.train.ppo_clip_range,
-            verbose=1,
-            device="auto",
-        )
-
-    model.learn(
-        total_timesteps=timesteps,
+            ent_coef=0.01,  # keeps the policy from collapsing to "always HOLD"
+        ),
         log_interval=10,
-        reset_num_timesteps=not is_finetune,  # continue step count if fine-tuning
     )
-
-    model.save(save_path)
-    logger.info(f"PPO model saved at {save_path}")
-
-    return model
-
-
-def load_ppo(path: str, env: StockTradingEnv) -> PPO:
-    # load PPO with env attached
-    vec_env = DummyVecEnv([lambda: env])
-    return PPO.load(path, env=vec_env, device="auto")
 
 
 def train_a2c(
     env: StockTradingEnv,
     timesteps: int = None,
     save_path: str = None,
-    existing_model_path: str = None,
+    finetune: bool = False,
 ) -> A2C:
-
-    timesteps = timesteps or config.train.timesteps
-    save_path = save_path or os.path.join(config.train.models_dir, "a2c_stock")
-
-    vec_env = DummyVecEnv([lambda: env])
-
-    # same logic as PPO for re-training
-    load_path = existing_model_path or save_path
-    is_finetune = os.path.exists(load_path + ".zip") or os.path.exists(load_path)
-
-    if is_finetune:
-        logger.info(f"Loading A2C model from {load_path}")
-        model = A2C.load(load_path, env=vec_env, device="auto")
-        model.set_env(vec_env)
-    else:
-        logger.info(f"Training A2C for {timesteps} steps")
-        model = A2C(
-            policy="MlpPolicy",
-            env=vec_env,
-            learning_rate=config.train.learning_rate,
-            n_steps=config.train.a2c_n_steps,
-            gamma=config.train.gamma,
-            verbose=1,
-            device="auto",
-        )
-
-    model.learn(
-        total_timesteps=timesteps,
-        log_interval=100,
-        reset_num_timesteps=not is_finetune,
+    return _fit(
+        A2C, "A2C", env,
+        timesteps or config.train.timesteps,
+        save_path or os.path.join(config.train.models_dir, "a2c_stock"),
+        finetune,
+        dict(n_steps=config.train.a2c_n_steps, ent_coef=0.01),
+        log_interval=1_000,
     )
 
-    model.save(save_path)
-    logger.info(f"A2C model saved at {save_path}")
 
-    return model
+def load_ppo(path: str, env: StockTradingEnv) -> PPO:
+    return PPO.load(path, env=DummyVecEnv([lambda: env]), device="auto")
 
 
 def load_a2c(path: str, env: StockTradingEnv) -> A2C:
-    # load A2C model
-    vec_env = DummyVecEnv([lambda: env])
-    return A2C.load(path, env=vec_env, device="auto")
+    return A2C.load(path, env=DummyVecEnv([lambda: env]), device="auto")

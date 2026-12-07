@@ -1,46 +1,49 @@
-# # -----------------------------
-# # Project specific directories
-# # -----------------------------
-# # Ignore data files (e.g. downloaded historical stock data)
-# /data/*
-# !/data/.gitkeep
-
-# # Ignore training logs and system logs
-# /logs/*
-# !/logs/.gitkeep
-
-# # Ignore trained model artifacts and checkpoints
-# /models/*
-# !/models/.gitkeep
-
-# Ignore environment variables containing API keys/secrets
+# -----------------------------
+# Secrets
+# -----------------------------
 .env
 .env.*
+!.env.example
+.streamlit/secrets.toml
 
 # -----------------------------
-# Python / Virtual Environment
+# Runtime output (regenerated automatically)
+# -----------------------------
+logs/
+data/predictions_*.json
+data/predictions_log.json
+data/sentiment_cache.json
+data/retrain_state.json
+data/*.tmp
+# Short-lived download caches; the *_archive.csv files ARE tracked
+data/*_[0-9]*d_*.csv
+data/*_[0-9]*y_*.csv
+data/*_max_*.csv
+
+# Legacy locations from older versions (paths are now project-root based)
+src/data/
+src/models/
+src/logs/
+installed.txt
+
+# -----------------------------
+# Python / virtual environments
 # -----------------------------
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
-
-# Virtual environments
+.pytest_cache/
 venv/
 env/
 .venv/
-.env/
 ENV/
-
-# Jupyter Notebook checkpoints
 .ipynb_checkpoints
 
 # -----------------------------
-# IDEs and OS files
+# IDE / OS
 # -----------------------------
-# VS Code
 .vscode/
-
-# Mac / Windows system files
+.idea/
 .DS_Store
 Thumbs.db

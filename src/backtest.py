@@ -1,280 +1,225 @@
+"""
+backtest.py — Evaluate agents on held-out data against a Buy & Hold baseline.
+
+Metrics are computed on the equity curve resampled to one point per trading
+day (config.data.bars_per_day bars), so Sharpe / Sortino / volatility are
+annualized with the usual sqrt(252).
+"""
+
+import json
+import os
+from datetime import datetime
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-from typing import Dict, Any, Optional, List
-import json
-import os
 
-from logger import get_logger
 from config import config
-from env import StockTradingEnv, HOLD, BUY, SELL, compute_sharpe_from_returns
+from env import HOLD, SELL, StockTradingEnv, compute_sharpe_from_returns
+from logger import get_logger
 
 logger = get_logger(__name__)
 
+# Keys persisted to backtest_results.json for every strategy.
+SUMMARY_KEYS = [
+    "total_return", "sharpe_ratio", "sortino_ratio", "max_drawdown",
+    "calmar_ratio", "win_rate", "profit_factor", "trade_count",
+    "exposure", "final_portfolio",
+]
+
 
 class Backtester:
-  
 
     def __init__(self, env: StockTradingEnv):
         self.env = env
 
-    def run(
-        self,
-        agent,
-        label: str = "Agent",
-        deterministic: bool = True,
-    ) -> Dict[str, Any]:
-       
+    # ------------------------------------------------------------------
+    # RUNNERS
+    # ------------------------------------------------------------------
+
+    def run(self, agent, label: str = "Agent", deterministic: bool = True) -> Dict[str, Any]:
+        """Run one full pass over the env's data with `agent` choosing actions."""
         obs, _ = self.env.reset()
         done = False
         portfolio_values = [self.env.initial_balance]
-        actions_taken = []
+        in_market = []
 
         while not done:
-            action, _ = agent.predict(obs, deterministic=deterministic)
-            action = int(np.asarray(action).flatten()[0])
-            action = max(HOLD, min(SELL, action))
-            obs, reward, terminated, truncated, info = self.env.step(action)
+            # SB3 models return (action, state); the ensemble returns
+            # (action, confidence, breakdown) — the action is always first.
+            action = agent.predict(obs, deterministic=deterministic)[0]
+            action = int(np.clip(int(np.asarray(action).flatten()[0]), HOLD, SELL))
+            obs, _, terminated, truncated, info = self.env.step(action)
             done = terminated or truncated
             portfolio_values.append(info["portfolio_value"])
-            actions_taken.append(int(action))
+            in_market.append(info["shares_held"] > 0)
 
-        metrics = self._compute_metrics(portfolio_values, actions_taken)
+        metrics = self._compute_metrics(portfolio_values)
+        trips = self.env.round_trips()
+        metrics["trade_count"] = int(self.env.trade_count)
+        metrics["win_rate"] = (
+            float(sum(t["return"] > 0 for t in trips) / len(trips)) if trips else 0.0
+        )
+        metrics["exposure"] = float(np.mean(in_market)) if in_market else 0.0
         metrics["label"] = label
         metrics["portfolio_history"] = portfolio_values
 
         logger.info(
-            f"Backtest [{label}] | "
-            f"Return: {metrics['total_return']:.2%} | "
-            f"Sharpe: {metrics['sharpe_ratio']:.2f} | "
-            f"MaxDD: {metrics['max_drawdown']:.2%}"
+            f"Backtest [{label}] | Return: {metrics['total_return']:+.2%} | "
+            f"Sharpe: {metrics['sharpe_ratio']:.2f} | MaxDD: {metrics['max_drawdown']:.2%} | "
+            f"Trades: {metrics['trade_count']} | Exposure: {metrics['exposure']:.0%}"
         )
         return metrics
 
     def run_buy_and_hold(self) -> Dict[str, Any]:
-        """
-        Buy & Hold baseline: buy on day 1, hold until last day, then sell.
-        This is the standard benchmark for any trading strategy.
-        """
-        df = self.env.df
+        """Buy everything on the first bar (paying costs) and hold to the end."""
+        prices = self.env.df["Close"].to_numpy(dtype=float)
         initial = self.env.initial_balance
-        start_price = float(df["Close"].iloc[0])
+        cost = config.env.transaction_cost
+        shares = initial / (prices[0] * (1 + cost))
+        portfolio_values = (shares * prices).tolist()
+        portfolio_values[-1] *= (1 - cost)          # exit cost on the last bar
+        portfolio_values = [initial] + portfolio_values[1:]
 
-        shares = initial / start_price
-        portfolio_values = [
-            initial + shares * (float(df["Close"].iloc[i]) - start_price)
-            for i in range(len(df))
-        ]
-
-        metrics = self._compute_metrics(
-            portfolio_values,
-            [BUY] + [HOLD] * (len(df) - 2) + [SELL]
-        )
-        metrics["label"] = "Buy & Hold"
-        metrics["portfolio_history"] = portfolio_values
-
+        metrics = self._compute_metrics(portfolio_values)
+        final_return = prices[-1] / prices[0] * (1 - cost) / (1 + cost) - 1
+        metrics.update({
+            "trade_count": 2,
+            "win_rate": 1.0 if final_return > 0 else 0.0,
+            "exposure": 1.0,
+            "label": "Buy & Hold",
+            "portfolio_history": portfolio_values,
+        })
         logger.info(
-            f"Backtest [Buy&Hold] | "
-            f"Return: {metrics['total_return']:.2%} | "
-            f"Sharpe: {metrics['sharpe_ratio']:.2f}"
+            f"Backtest [Buy&Hold] | Return: {metrics['total_return']:+.2%} | "
+            f"Sharpe: {metrics['sharpe_ratio']:.2f} | MaxDD: {metrics['max_drawdown']:.2%}"
         )
         return metrics
 
-    def compare(
-        self,
-        agents: Dict[str, Any],
-        include_buy_hold: bool = True,
-    ) -> pd.DataFrame:
-        """
-        Run and compare multiple agents.
+    # ------------------------------------------------------------------
+    # COMPARISON / EXPORT
+    # ------------------------------------------------------------------
 
-        Args:
-            agents: Dict of name → agent
-            include_buy_hold: Add Buy & Hold baseline to comparison
-
-        Returns:
-            DataFrame with one row per strategy
-        """
-        results = []
-
+    def run_all(self, agents: Dict[str, Any], include_buy_hold: bool = True) -> Dict[str, Dict]:
+        """Run every agent once (plus the baseline). Returns name -> metrics."""
+        results = {}
         if include_buy_hold:
-            bh = self.run_buy_and_hold()
-            results.append({
-                "Strategy": bh["label"],
-                "Total Return": f"{bh['total_return']:.2%}",
-                "Sharpe Ratio": f"{bh['sharpe_ratio']:.3f}",
-                "Max Drawdown": f"{bh['max_drawdown']:.2%}",
-                "Win Rate": f"{bh['win_rate']:.2%}",
-                "Trades": bh["trade_count"],
-                "Final Value": f"{bh['final_portfolio']:.2f}",
-                "_total_return": bh["total_return"],
-                "_sharpe": bh["sharpe_ratio"],
-            })
-
+            results["buy_hold"] = self.run_buy_and_hold()
         for name, agent in agents.items():
-            r = self.run(agent, label=name)
-            results.append({
-                "Strategy": name,
-                "Total Return": f"{r['total_return']:.2%}",
-                "Sharpe Ratio": f"{r['sharpe_ratio']:.3f}",
+            results[name] = self.run(agent, label=name)
+        return results
+
+    @staticmethod
+    def comparison_table(results: Dict[str, Dict]) -> pd.DataFrame:
+        rows = []
+        for name, r in results.items():
+            rows.append({
+                "Strategy": "Buy & Hold" if name == "buy_hold" else name.upper(),
+                "Total Return": f"{r['total_return']:+.2%}",
+                "Sharpe": f"{r['sharpe_ratio']:.2f}",
                 "Max Drawdown": f"{r['max_drawdown']:.2%}",
-                "Win Rate": f"{r['win_rate']:.2%}",
+                "Win Rate": f"{r['win_rate']:.0%}",
                 "Trades": r["trade_count"],
-                "Final Value": f"{r['final_portfolio']:.2f}",
-                "_total_return": r["total_return"],
+                "Exposure": f"{r.get('exposure', 0):.0%}",
                 "_sharpe": r["sharpe_ratio"],
             })
+        df = pd.DataFrame(rows).sort_values("_sharpe", ascending=False)
+        return df.drop(columns=["_sharpe"])
 
-        df = pd.DataFrame(results)
-        df = df.sort_values("_sharpe", ascending=False).drop(
-            columns=["_total_return", "_sharpe"]
-        )
-        return df
+    def compare(self, agents: Dict[str, Any], include_buy_hold: bool = True) -> pd.DataFrame:
+        return self.comparison_table(self.run_all(agents, include_buy_hold))
+
+    @staticmethod
+    def export(
+        results: Dict[str, Dict],
+        save_path: str = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Dict]:
+        """Persist the summary metrics (no equity curves) as JSON."""
+        save_path = save_path or config.backtest.results_file
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        summary = {
+            name: {k: _json_safe(r.get(k, 0.0)) for k in SUMMARY_KEYS}
+            for name, r in results.items()
+        }
+        payload = {"updated_at": datetime.now().isoformat(timespec="seconds")}
+        payload.update(meta or {})
+        payload["strategies"] = summary
+        with open(save_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        logger.info(f"Backtest results exported to {save_path}")
+        return summary
 
     def compare_and_export(
         self,
         agents: Dict[str, Any],
         save_path: str = None,
         include_buy_hold: bool = True,
-    ) -> Dict[str, Any]:
-        """
-        Run comparison and export results to JSON.
-        Used by the retrainer to persist backtest results after each retrain.
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Dict]:
+        return self.export(self.run_all(agents, include_buy_hold), save_path, meta)
 
-        Args:
-            agents: Dict of name → agent
-            save_path: JSON file path (defaults to models/backtest_results.json)
-            include_buy_hold: Add Buy & Hold baseline
-
-        Returns:
-            Dict with raw metrics per strategy
-        """
-        save_path = save_path or os.path.join(
-            config.train.models_dir, "backtest_results.json"
-        )
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-        results = {}
-
-        if include_buy_hold:
-            bh = self.run_buy_and_hold()
-            results["buy_hold"] = {
-                "total_return": bh.get("total_return", 0),
-                "sharpe_ratio": bh.get("sharpe_ratio", 0),
-                "max_drawdown": bh.get("max_drawdown", 0),
-                "win_rate": bh.get("win_rate", 0),
-                "calmar_ratio": bh.get("calmar_ratio", 0),
-            }
-
-        for name, agent in agents.items():
-            r = self.run(agent, label=name)
-            results[name] = {
-                "total_return": r.get("total_return", 0),
-                "sharpe_ratio": r.get("sharpe_ratio", 0),
-                "max_drawdown": r.get("max_drawdown", 0),
-                "win_rate": r.get("win_rate", 0),
-                "calmar_ratio": r.get("calmar_ratio", 0),
-                "trade_count": r.get("trade_count", 0),
-                "final_portfolio": r.get("final_portfolio", 0),
-            }
-
-        # Add metadata
-        from datetime import datetime
-        export = {
-            "updated_at": datetime.now().isoformat(),
-            "strategies": results,
-        }
-
-        with open(save_path, "w") as f:
-            json.dump(export, f, indent=2)
-
-        logger.info(f"Backtest results exported to {save_path}")
-        return results
+    # ------------------------------------------------------------------
+    # METRICS
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _daily_portfolio_values(portfolio_values: List[float]) -> np.ndarray:
-        """Downsample intraday equity curve to ~daily points for Sharpe."""
-        pv = np.array(portfolio_values, dtype=float)
-        if len(pv) <= 400:
-            return pv
-        bars_per_day = max(1, round(len(pv) / (252 * 2)))
-        daily = pv[::bars_per_day]
-        return daily if len(daily) >= 2 else pv
+        """Sample the intraday equity curve once per trading day (+ final value)."""
+        pv = np.asarray(portfolio_values, dtype=float)
+        step = config.data.bars_per_day
+        daily = pv[::step]
+        if (len(pv) - 1) % step != 0:
+            daily = np.append(daily, pv[-1])
+        return daily
 
     @staticmethod
-    def _compute_sharpe_from_returns(
-        returns: np.ndarray,
-        periods_per_year: int = 252,
-    ) -> float:
-        return compute_sharpe_from_returns(returns, periods_per_year)
-
-    @staticmethod
-    def _compute_metrics(
-        portfolio_values: List[float],
-        actions: List[int],
-    ) -> Dict[str, Any]:
-        """
-        Compute all performance metrics from portfolio value time series.
-        """
-        pv = np.array(portfolio_values, dtype=float)
+    def _compute_metrics(portfolio_values: List[float]) -> Dict[str, Any]:
+        pv = np.asarray(portfolio_values, dtype=float)
         if len(pv) < 2:
-            return {}
+            return {k: 0.0 for k in SUMMARY_KEYS}
 
-        daily_pv = Backtester._daily_portfolio_values(portfolio_values)
-        daily_returns = np.diff(daily_pv) / (daily_pv[:-1] + 1e-9)
+        daily_pv = Backtester._daily_portfolio_values(pv)
+        daily_returns = np.diff(daily_pv) / daily_pv[:-1]
+        ppy = config.data.trading_days_per_year
 
-        # Total Return
-        total_return = (pv[-1] - pv[0]) / pv[0]
+        total_return = float(pv[-1] / pv[0] - 1)
+        sharpe = compute_sharpe_from_returns(daily_returns, ppy)
 
-        # Sharpe Ratio (annualized on daily resampled returns)
-        sharpe = Backtester._compute_sharpe_from_returns(daily_returns)
-
-        # Sortino Ratio (only downside deviation)
-        rf_daily = (1 + config.backtest.risk_free_rate) ** (1 / 252) - 1
-        excess_returns = daily_returns - rf_daily
-        downside = excess_returns[excess_returns < 0]
+        rf_daily = (1 + config.backtest.risk_free_rate) ** (1 / ppy) - 1
+        excess = daily_returns - rf_daily
+        downside = np.minimum(excess, 0.0)
+        downside_dev = float(np.sqrt(np.mean(downside ** 2))) if len(downside) else 0.0
         sortino = (
-            (excess_returns.mean() / (downside.std() + 1e-9)) * np.sqrt(252)
-            if len(downside) > 0 and downside.std() > 1e-10 else 0.0
+            float(excess.mean() / downside_dev * np.sqrt(ppy))
+            if downside_dev > 1e-12 and daily_returns.std() > 1e-12 else 0.0
         )
 
-        # Max Drawdown
         peak = np.maximum.accumulate(pv)
-        drawdowns = (pv - peak) / (peak + 1e-9)
-        max_drawdown = float(drawdowns.min())
+        max_drawdown = float(((pv - peak) / peak).min())
+        calmar = float(total_return / abs(max_drawdown)) if max_drawdown < -1e-9 else 0.0
 
-        # Calmar Ratio
-        calmar = abs(total_return / (max_drawdown + 1e-9))
-
-        # Win Rate (profitable days)
-        wins = np.sum(daily_returns > 0)
-        win_rate = wins / len(daily_returns) if len(daily_returns) > 0 else 0.0
-
-        # Trade stats
-        buy_indices  = [i for i, a in enumerate(actions) if a == BUY]
-        sell_indices = [i for i, a in enumerate(actions) if a == SELL]
-        trade_count  = len(buy_indices) + len(sell_indices)
-
-        # Profit Factor: gross profits / gross losses
-        profitable_days = daily_returns[daily_returns > 0]
-        losing_days = abs(daily_returns[daily_returns < 0])
-        profit_factor = (
-            profitable_days.sum() / (losing_days.sum() + 1e-9)
-            if len(losing_days) > 0 else float("inf")
-        )
+        gains = daily_returns[daily_returns > 0].sum()
+        losses = -daily_returns[daily_returns < 0].sum()
+        profit_factor = float(gains / losses) if losses > 1e-12 else 0.0
 
         return {
-            "total_return": float(total_return),
+            "total_return": total_return,
             "sharpe_ratio": float(sharpe),
-            "sortino_ratio": float(sortino),
-            "calmar_ratio": float(calmar),
-            "max_drawdown": float(max_drawdown),
-            "win_rate": float(win_rate),
-            "profit_factor": float(profit_factor),
-            "trade_count": trade_count,
+            "sortino_ratio": sortino,
+            "calmar_ratio": calmar,
+            "max_drawdown": max_drawdown,
+            "profit_factor": profit_factor,
             "final_portfolio": float(pv[-1]),
-            "volatility": float(daily_returns.std() * np.sqrt(252)) if len(daily_returns) > 1 else 0.0,
-            "best_day": float(daily_returns.max()) if len(daily_returns) > 0 else 0.0,
-            "worst_day": float(daily_returns.min()) if len(daily_returns) > 0 else 0.0,
+            "volatility": float(daily_returns.std() * np.sqrt(ppy)) if len(daily_returns) > 1 else 0.0,
+            "n_days": int(len(daily_returns)),
         }
-        
+
+
+def _json_safe(v):
+    if isinstance(v, (np.floating, float)):
+        v = float(v)
+        return v if np.isfinite(v) else 0.0
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    return v

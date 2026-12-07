@@ -21,11 +21,11 @@ import json
 import os
 import time
 from datetime import datetime
-from typing import List, Optional, Dict
+from typing import Dict, List
 
 from logger import get_logger
 from config import config
-from universe import NIFTY50
+
 
 logger = get_logger(__name__)
 
@@ -299,7 +299,7 @@ class SentimentAnalyzer:
     def _load_cache(self):
         if os.path.exists(self.cfg.cache_file):
             try:
-                with open(self.cfg.cache_file, "r") as f:
+                with open(self.cfg.cache_file, "r", encoding="utf-8") as f:
                     self._cache = json.load(f)
             except Exception:
                 self._cache = {}
@@ -307,7 +307,7 @@ class SentimentAnalyzer:
     def _save_cache(self):
         os.makedirs(os.path.dirname(self.cfg.cache_file), exist_ok=True)
         try:
-            with open(self.cfg.cache_file, "w") as f:
+            with open(self.cfg.cache_file, "w", encoding="utf-8") as f:
                 json.dump(self._cache, f, indent=2)
         except Exception as e:
             logger.warning(f"Could not save sentiment cache: {e}")

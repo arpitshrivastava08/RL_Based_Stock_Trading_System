@@ -1,48 +1,70 @@
 {
   "success": true,
   "ticker": "^NSEI",
-  "retrained_at": "2026-04-08T17:38:24.931380",
+  "retrained_at": "2026-12-07T14:56:11",
   "agents_trained": [
     "ppo",
     "dqn",
+    "ddqn",
     "a2c"
   ],
   "training_results": {
     "ppo": {
       "status": "success",
-      "elapsed_sec": 25.0
+      "elapsed_sec": 10.6
     },
     "dqn": {
       "status": "success",
-      "elapsed_sec": 19.0
+      "elapsed_sec": 2.5
     },
     "ddqn": {
-      "status": "failed",
-      "error": "'int' object has no attribute 'state'"
+      "status": "success",
+      "elapsed_sec": 23.2
     },
     "a2c": {
       "status": "success",
-      "elapsed_sec": 25.9
+      "elapsed_sec": 3.7
     }
   },
   "backtest_metrics": {
+    "buy_hold": {
+      "total_return": 0.011049428463799638,
+      "sharpe_ratio": 6.6102198911708365,
+      "max_drawdown": -0.013275869762343503,
+      "trade_count": 2
+    },
     "ppo": {
       "total_return": 0.0,
-      "sharpe_ratio": -3671020.5930133024,
-      "max_drawdown": 0.0
+      "sharpe_ratio": 0.0,
+      "max_drawdown": 0.0,
+      "trade_count": 0
     },
     "dqn": {
       "total_return": 0.0,
-      "sharpe_ratio": -3671020.5930133024,
-      "max_drawdown": 0.0
+      "sharpe_ratio": 0.0,
+      "max_drawdown": 0.0,
+      "trade_count": 0
+    },
+    "ddqn": {
+      "total_return": 0.0,
+      "sharpe_ratio": 0.0,
+      "max_drawdown": 0.0,
+      "trade_count": 0
     },
     "a2c": {
-      "total_return": 0.0,
-      "sharpe_ratio": -3671020.5930133024,
-      "max_drawdown": 0.0
+      "total_return": 0.010387712866191334,
+      "sharpe_ratio": 6.473568165181954,
+      "max_drawdown": -0.013275869762343512,
+      "trade_count": 1
+    },
+    "ensemble": {
+      "total_return": 0.010387712866191334,
+      "sharpe_ratio": 6.473568165181954,
+      "max_drawdown": -0.013275869762343512,
+      "trade_count": 1
     }
   },
-  "elapsed_sec": 83.3,
-  "new_bar_count": 29640,
-  "window_used": 1600
+  "elapsed_sec": 42.2,
+  "new_bars": 0,
+  "window_used": 3000
 }
